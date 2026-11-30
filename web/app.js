@@ -1202,6 +1202,7 @@ async function pageSettings(app) {
         <option value="github" ${settings.update_source === 'github' ? 'selected' : ''}>国际源（GitHub）</option>
       </select>
       <button type="button" class="sm" onclick="checkUpdateManual(this)">检查更新</button>
+      <button type="button" class="sm danger" onclick="quitServer(this)">停止服务</button>
     </span>
   </div>`;
 }
@@ -1248,6 +1249,19 @@ async function saveUpdateSource(val) {
     toast('更新源已切换为：' + (labels[val] || val));
   } catch (e) {
     toast('保存更新源失败：' + e.message, 5000);
+  }
+}
+
+async function quitServer(btn) {
+  if (!confirm('确定要停止 Action2MCP 后台服务吗？\n停止后已连接的 AI 工具将暂时不可用，需要重新启动服务。')) return;
+  if (btn) { btn.disabled = true; btn.textContent = '正在停止…'; }
+  try {
+    await api('POST', '/api/quit', {});
+    toast('Action2MCP 后台服务已停止，可关闭此页面', 8000);
+    if (btn && btn.isConnected) btn.textContent = '已停止';
+  } catch (e) {
+    toast('停止服务失败：' + e.message, 5000);
+    if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = '停止服务'; }
   }
 }
 

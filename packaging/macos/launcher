@@ -1,0 +1,14 @@
+#!/bin/sh
+# Action2MCP macOS 无终端后台启动器（由 Action2MCP.app 调用，不弹出终端窗口）
+APP_DIR="$(cd "$(dirname "$0")/../../.." && pwd)"
+cd "$APP_DIR" || exit 1
+xattr -dr com.apple.quarantine "$APP_DIR" 2>/dev/null
+chmod +x "$APP_DIR/a2m" 2>/dev/null
+mkdir -p "$APP_DIR/data"
+OUT="$("$APP_DIR/a2m" start 2>&1)"
+RC=$?
+if [ "$RC" -ne 0 ]; then
+  printf '%s\n' "$OUT" >> "$APP_DIR/data/server.log"
+  osascript -e 'display alert "Action2MCP 启动失败" message "请查看程序目录下的 data/server.log 获取详细原因。" as critical' >/dev/null 2>&1
+  exit "$RC"
+fi

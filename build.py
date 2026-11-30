@@ -86,34 +86,41 @@ def sync_version_files(version=None):
 def readme(goos):
     t = open(os.path.join(PKG, "README.tmpl.md"), encoding="utf-8").read()
     if goos == "windows":
-        rows = "| Windows | 双击 `start.bat`（或直接双击 `a2m.exe`） |"
+        rows = "| Windows | 双击 `start.vbs`（完全无黑框后台启动）或 `start.bat`（后台启动后自动关闭黑框） |"
         cli, ex, ext = "a2m", r"C:\\Tools\\Action2MCP\\a2m.exe", r"C:\\Tools\\Action2MCP\\a2m.exe"
-        note = ("- Windows 首次运行时，如果出现「Windows 已保护你的电脑」，点「更多信息」→「仍要运行」。\n"
-                "- 命令行用法：在程序文件夹的地址栏输入 `cmd` 并回车，然后执行 `a2m rec ...`。")
+        note = ("- 推荐双击 `start.vbs` 静默后台启动（不会弹出命令行窗口，避免误关终端停服）；需要停止服务时，在控制台「接入 AI / 设置」点击「停止服务」，或执行 `a2m quit`。\n"
+                "- Windows 首次运行时，如果出现「Windows 已保护你的电脑」，点「更多信息」→「仍要运行」。\n"
+                "- 命令行用法：在程序文件夹的地址栏输入 `cmd` 并回车，然后执行 `a2m rec ...`；如需前台查看实时日志，可执行 `a2m serve`。")
         ex_toml = r"C:\\Tools\\Action2MCP\\a2m.exe"
     elif goos == "darwin":
-        rows = "| macOS | 双击 `start.command`。第一次如果提示“无法验证开发者”：**右键 → 打开**，再点「打开」 |"
+        rows = "| macOS | 双击 `Action2MCP.app`（无终端后台启动）。第一次若提示“无法验证开发者”：**右键 → 打开**，再点「打开」 |"
         cli, ex = "./a2m", "/Users/你的用户名/Action2MCP/a2m"
-        note = ("- macOS 第一次运行需要 **右键 → 打开**。`start.command` 会自动解除隔离标记。如果仍然被拦截，在终端执行：\n"
+        note = ("- 推荐直接双击 `Action2MCP.app` 启动：服务完全在后台运行，**不会弹出终端窗口**，避免误关终端导致服务停止（运行日志保存在 `data/server.log`）。\n"
+                "- 停止服务：在控制台「接入 AI / 设置」点击「停止服务」，或在终端执行 `./a2m quit`；如需前台调试，可执行 `./a2m serve`。\n"
+                "- macOS 第一次运行需要 **右键 → 打开**。若仍被系统隔离拦截，在终端执行：\n"
                 "  `xattr -dr com.apple.quarantine 解压目录`\n"
                 "- 请选择与芯片对应的版本：M1/M2/M3/M4 选 AppleSilicon，老款 Intel Mac 选 Intel。")
         ex_toml = ex
     else:
-        rows = "| Linux | 终端执行 `./start.sh`（或 `./a2m`） |"
+        rows = "| Linux | 终端执行 `./start.sh`（或 `./a2m`），服务在后台启动并自动脱离终端 |"
         cli, ex = "./a2m", "/home/你的用户名/Action2MCP/a2m"
-        note = "- Linux 需要图形桌面才能显示录制浏览器。以 root 身份运行 Chrome 时，请在 `data/config.json` 里设置 `\"no_sandbox\": true`。"
+        note = ("- `./start.sh` 与 `./a2m` 默认以守护方式后台启动（关闭终端不会停止服务，日志写入 `data/server.log`）；停止服务可在控制台「接入 AI / 设置」点击「停止服务」或执行 `./a2m quit`，前台调试可执行 `./a2m serve`。\n"
+                "- Linux 需要图形桌面才能显示录制浏览器。以 root 身份运行 Chrome 时，请在 `data/config.json` 里设置 `\"no_sandbox\": true`。")
         ex_toml = ex
     return (t.replace("{{START_ROWS}}", rows).replace("{{CLI}}", cli)
              .replace("{{EXAMPLE_PATH_TOML}}", ex_toml.replace("\\\\", "\\\\"))
              .replace("{{EXAMPLE_PATH}}", ex).replace("{{OS_NOTE}}", note))
 
-def add(z, path, arc, exe=False):
+def add_bytes(z, data, arc, exe=False):
     info = zipfile.ZipInfo(arc, date_time=(2026, 11, 2, 0, 0, 0))
     info.compress_type = zipfile.ZIP_DEFLATED
     info.create_system = 3
     info.external_attr = ((0o755 if exe else 0o644) | stat.S_IFREG) << 16
+    z.writestr(info, data)
+
+def add(z, path, arc, exe=False):
     with open(path, "rb") as f:
-        z.writestr(info, f.read())
+        add_bytes(z, f.read(), arc, exe=exe)
 
 def main():
     if "--sync-version" in sys.argv[1:]:
@@ -136,11 +143,18 @@ def main():
             add(z, out, f"{folder}/{binname}", exe=True)
             add(z, rd, f"{folder}/README.md")
             if goos == "windows":
+                add(z, os.path.join(PKG, "start.vbs"), f"{folder}/start.vbs")
                 add(z, os.path.join(PKG, "start.bat"), f"{folder}/start.bat")
             else:
                 add(z, os.path.join(PKG, "start.sh"), f"{folder}/start.sh", exe=True)
                 if goos == "darwin":
                     add(z, os.path.join(PKG, "start.command"), f"{folder}/start.command", exe=True)
+                    plist = open(os.path.join(PKG, "macos", "Info.plist"), encoding="utf-8").read().replace("{{VERSION}}", VERSION)
+                    add_bytes(z, plist.encode("utf-8"), f"{folder}/Action2MCP.app/Contents/Info.plist")
+                    add(z, os.path.join(PKG, "macos", "launcher"), f"{folder}/Action2MCP.app/Contents/MacOS/launcher", exe=True)
+                    icns = os.path.join(PKG, "macos", "AppIcon.icns")
+                    if os.path.exists(icns):
+                        add(z, icns, f"{folder}/Action2MCP.app/Contents/Resources/AppIcon.icns")
         shutil.rmtree(os.path.join(DIST, f"build-{goos}-{arch}"))
         print(zpath, os.path.getsize(zpath) // 1024, "KB")
 

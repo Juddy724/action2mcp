@@ -27,8 +27,9 @@ import (
 const usage = `Action2MCP %s —— 把浏览器里的业务操作录成 AI 可调用的 MCP 工具
 
 用法:
-  a2m                       启动本地服务并打开控制台（同 a2m serve）
-  a2m serve [--no-open]     启动本地服务（http://localhost:7788）
+  a2m                       后台静默启动服务并打开控制台（同 a2m start，不占终端）
+  a2m start [--no-open]     后台启动服务（日志写入 data/server.log）
+  a2m serve [--no-open]     前台运行服务（供调试或进程管理器使用，http://localhost:7788）
   a2m rec <名称> [起始网址]   开始录制（会自动启动服务并打开专用浏览器）
   a2m stop                  结束当前录制
   a2m login [网址]           打开专用浏览器登录（不录制），登录态会被工具调用复用
@@ -49,7 +50,7 @@ var exitServer = func() {}
 func Main() {
 	log.SetFlags(log.Ltime)
 	args := os.Args[1:]
-	cmd := "serve"
+	cmd := "start"
 	if len(args) > 0 {
 		cmd = args[0]
 		args = args[1:]
@@ -57,7 +58,23 @@ func Main() {
 	dataDir := config.ResolveDataDir()
 	var err error
 	switch cmd {
-	case "serve", "start":
+	case "start":
+		open := true
+		foreground := false
+		for _, a := range args {
+			switch a {
+			case "--no-open":
+				open = false
+			case "--foreground", "-f":
+				foreground = true
+			}
+		}
+		if foreground {
+			err = cmdServe(dataDir, open)
+		} else {
+			err = cmdStart(dataDir, open)
+		}
+	case "serve":
 		open := true
 		for _, a := range args {
 			if a == "--no-open" {
@@ -110,13 +127,18 @@ func Main() {
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "错误:", err)
-		if len(os.Args) == 1 {
-			// launched by double-click: keep the window open so the message can be read
+		if len(os.Args) == 1 && isInteractiveStdin() {
+			// launched by double-click inside a terminal: keep the window open so the message can be read
 			fmt.Fprintln(os.Stderr, "\n按回车键关闭此窗口…")
 			bufio.NewReader(os.Stdin).ReadString('\n')
 		}
 		os.Exit(1)
 	}
+}
+
+func isInteractiveStdin() bool {
+	fi, err := os.Stdin.Stat()
+	return err == nil && (fi.Mode()&os.ModeCharDevice) != 0
 }
 
 func baseURL(dataDir string) string {
@@ -205,18 +227,31 @@ func ensureServer(dataDir string) error {
 		}
 		return nil
 	}
+	cfg := config.LoadConfig(dataDir)
+	if ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", cfg.Port)); err != nil {
+		return fmt.Errorf("端口 %d 已被其他程序占用: %v（可在 data/config.json 修改 port）", cfg.Port, err)
+	} else {
+		ln.Close()
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		return err
 	}
 	os.MkdirAll(dataDir, 0o755)
-	logf, _ := os.OpenFile(filepath.Join(dataDir, "server.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	logPath := filepath.Join(dataDir, "server.log")
+	logf, _ := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	c := exec.Command(exe, "serve", "--no-open")
 	c.Env = append(os.Environ(), "A2M_DATA="+dataDir)
 	c.Stdout, c.Stderr, c.Stdin = logf, logf, nil
 	detach(c)
 	if err := c.Start(); err != nil {
+		if logf != nil {
+			logf.Close()
+		}
 		return fmt.Errorf("启动后台服务失败: %v", err)
+	}
+	if logf != nil {
+		logf.Close()
 	}
 	c.Process.Release()
 	for i := 0; i < 100; i++ {
@@ -225,7 +260,37 @@ func ensureServer(dataDir string) error {
 			return nil
 		}
 	}
-	return errors.New("后台服务启动超时，请查看 data/server.log")
+	return fmt.Errorf("后台服务启动超时，请查看 %s", logPath)
+}
+
+// cmdStart starts Action2MCP as a detached background daemon, opens the console URL,
+// and exits immediately without holding a terminal window open.
+func cmdStart(dataDir string, open bool) error {
+	cfg := config.LoadConfig(dataDir)
+	consoleURL := fmt.Sprintf("http://localhost:%d/", cfg.Port)
+	if alive, other := probeServer(dataDir); alive {
+		if other != "" {
+			return portTakenErr(dataDir, other)
+		}
+		var st Status
+		_, _ = apiCall(dataDir, "GET", "/api/status", nil, &st)
+		fmt.Printf("Action2MCP %s 已在后台运行 (pid %d)\n  控制台: %s\n", Version, st.PID, consoleURL)
+		if open && (cfg.OpenConsole == nil || *cfg.OpenConsole) {
+			openURL(consoleURL)
+		}
+		return nil
+	}
+	if err := ensureServer(dataDir); err != nil {
+		return err
+	}
+	var st Status
+	_, _ = apiCall(dataDir, "GET", "/api/status", nil, &st)
+	fmt.Printf("Action2MCP %s 已在后台启动 (pid %d)\n  控制台:   %s\n  MCP 地址: http://localhost:%d/mcp\n  日志文件: %s\n  关闭服务: 在控制台「接入 AI / 设置」点击「停止服务」，或执行 a2m quit\n",
+		Version, st.PID, consoleURL, cfg.Port, filepath.Join(dataDir, "server.log"))
+	if open && (cfg.OpenConsole == nil || *cfg.OpenConsole) {
+		openURL(consoleURL)
+	}
+	return nil
 }
 
 func spawnRestart(exePath, dataDir string) error {

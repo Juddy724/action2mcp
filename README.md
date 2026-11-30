@@ -1,6 +1,6 @@
 # Action2MCP
 
-[![Release](https://img.shields.io/badge/release-v0.7.9-4f46e5)](https://github.com/Juddy724/action2mcp/releases/latest)
+[![Release](https://img.shields.io/badge/release-v0.7.10-4f46e5)](https://github.com/Juddy724/action2mcp/releases/latest)
 [![Go](https://img.shields.io/badge/Go-1.27%2B-00ADD8)](https://go.dev/)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-64748b)](#下载与安装)
 [![MCP](https://img.shields.io/badge/protocol-MCP%20(HTTP%20%2F%20Stdio)-10b981)](#快速上手)
@@ -9,7 +9,7 @@
 无需改造存量后台或手写胶水接口——在专用浏览器里操作一遍即可沉淀为标准化 MCP 工具，同时将数据库、缓存、消息队列与 WebSocket 终端/SQL 控制台统一纳入本地安全网关。单文件跨平台运行，凭证与数据 100% 留在本机。
 
 <!-- version-banner:start -->
-> **最新版本：v0.7.9** ｜ [国内下载（Gitee Releases）](https://gitee.com/tricycle/action2mcp/releases) ｜ [国际下载（GitHub Releases）](https://github.com/Juddy724/action2mcp/releases/latest)
+> **最新版本：v0.7.10** ｜ [国内下载（Gitee Releases）](https://gitee.com/tricycle/action2mcp/releases) ｜ [国际下载（GitHub Releases）](https://github.com/Juddy724/action2mcp/releases/latest)
 > 升级时保留原 `data/` 目录和 `secret.key`，即可无缝继承已有工具、流程包与配置；内置定时更新会自动按网络环境选择国内（Gitee）或国际（GitHub）源。
 <!-- version-banner:end -->
 
@@ -60,12 +60,12 @@
 电脑需已安装 **Google Chrome** 或 **Microsoft Edge**（录制与自动重登使用独立专用窗口，不影响日常浏览器）。
 
 <!-- download-table:start -->
-| 平台 | 国内下载（Gitee · v0.7.9） | 国际下载（GitHub · v0.7.9） |
+| 平台 | 国内下载（Gitee · v0.7.10） | 国际下载（GitHub · v0.7.10） |
 |---|---|---|
-| macOS (Apple 芯片) | [Action2MCP-0.7.9-macOS-AppleSilicon.zip](https://gitee.com/tricycle/action2mcp/releases/download/v0.7.9/Action2MCP-0.7.9-macOS-AppleSilicon.zip) | [Action2MCP-0.7.9-macOS-AppleSilicon.zip](https://github.com/Juddy724/action2mcp/releases/download/v0.7.9/Action2MCP-0.7.9-macOS-AppleSilicon.zip) |
-| macOS (Intel) | [Action2MCP-0.7.9-macOS-Intel.zip](https://gitee.com/tricycle/action2mcp/releases/download/v0.7.9/Action2MCP-0.7.9-macOS-Intel.zip) | [Action2MCP-0.7.9-macOS-Intel.zip](https://github.com/Juddy724/action2mcp/releases/download/v0.7.9/Action2MCP-0.7.9-macOS-Intel.zip) |
-| Windows x64 | [Action2MCP-0.7.9-Windows-x64.zip](https://gitee.com/tricycle/action2mcp/releases/download/v0.7.9/Action2MCP-0.7.9-Windows-x64.zip) | [Action2MCP-0.7.9-Windows-x64.zip](https://github.com/Juddy724/action2mcp/releases/download/v0.7.9/Action2MCP-0.7.9-Windows-x64.zip) |
-| Linux x64 | [Action2MCP-0.7.9-Linux-x64.zip](https://gitee.com/tricycle/action2mcp/releases/download/v0.7.9/Action2MCP-0.7.9-Linux-x64.zip) | [Action2MCP-0.7.9-Linux-x64.zip](https://github.com/Juddy724/action2mcp/releases/download/v0.7.9/Action2MCP-0.7.9-Linux-x64.zip) |
+| macOS (Apple 芯片) | [Action2MCP-0.7.10-macOS-AppleSilicon.zip](https://gitee.com/tricycle/action2mcp/releases/download/v0.7.10/Action2MCP-0.7.10-macOS-AppleSilicon.zip) | [Action2MCP-0.7.10-macOS-AppleSilicon.zip](https://github.com/Juddy724/action2mcp/releases/download/v0.7.10/Action2MCP-0.7.10-macOS-AppleSilicon.zip) |
+| macOS (Intel) | [Action2MCP-0.7.10-macOS-Intel.zip](https://gitee.com/tricycle/action2mcp/releases/download/v0.7.10/Action2MCP-0.7.10-macOS-Intel.zip) | [Action2MCP-0.7.10-macOS-Intel.zip](https://github.com/Juddy724/action2mcp/releases/download/v0.7.10/Action2MCP-0.7.10-macOS-Intel.zip) |
+| Windows x64 | [Action2MCP-0.7.10-Windows-x64.zip](https://gitee.com/tricycle/action2mcp/releases/download/v0.7.10/Action2MCP-0.7.10-Windows-x64.zip) | [Action2MCP-0.7.10-Windows-x64.zip](https://github.com/Juddy724/action2mcp/releases/download/v0.7.10/Action2MCP-0.7.10-Windows-x64.zip) |
+| Linux x64 | [Action2MCP-0.7.10-Linux-x64.zip](https://gitee.com/tricycle/action2mcp/releases/download/v0.7.10/Action2MCP-0.7.10-Linux-x64.zip) | [Action2MCP-0.7.10-Linux-x64.zip](https://github.com/Juddy724/action2mcp/releases/download/v0.7.10/Action2MCP-0.7.10-Linux-x64.zip) |
 
 > 也可直接访问 [Gitee Releases（国内）](https://gitee.com/tricycle/action2mcp/releases) 或 [GitHub Releases（国际）](https://github.com/Juddy724/action2mcp/releases/latest) 查看完整更新日志并下载。
 <!-- download-table:end -->
@@ -76,7 +76,7 @@
 
 ## 快速上手
 
-1. **启动控制台**：解压后运行 `start.command`（macOS）、`start.bat`（Windows）或 `start.sh`（Linux），浏览器打开 [http://localhost:7788](http://localhost:7788)。
+1. **后台无终端启动控制台**：解压后双击 `Action2MCP.app`（macOS，推荐；`start.command` 同样后台启动）、`start.vbs`（Windows，无黑框；`start.bat` 后台启动后自动关闭窗口）或运行 `./start.sh`（Linux），服务在后台静默运行（日志写入 `data/server.log`）并自动打开 [http://localhost:7788](http://localhost:7788)。停止服务可在控制台「接入 AI / 设置」点击「停止服务」，或执行 `a2m quit`。
 2. **录制或纳管能力**：
    - 在 **「录制」** 页点击开始录制，在专用浏览器完成一遍业务操作后将核心请求保存为工具；
    - 或在 **「中间件」** 页登记数据库 / Redis / MQ / WebSocket 控制台。
