@@ -897,8 +897,11 @@ func (a *Engine) send(p *PreparedCall, secrets *[]string) (*CallResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	call := func(cookies []Cookie, src string) (*CallResult, error) {
+		return a.callHTTP(t, method, u, headers, body, cookies, src, secrets)
+	}
 	cookies, src := a.cookies(u)
-	res, err := a.Call(t, method, u, headers, body, cookies, src)
+	res, err := call(cookies, src)
 	if err != nil {
 		return nil, err
 	}
@@ -912,7 +915,7 @@ func (a *Engine) send(p *PreparedCall, secrets *[]string) (*CallResult, error) {
 			newH, _ := CookieHeader(fresh, u)
 			if newH != "" && newH != oldH {
 				a.replaceCookies(fresh)
-				if r2, err := a.Call(t, method, u, headers, body, fresh, "浏览器配置（后台读取）"); err == nil {
+				if r2, err := call(fresh, "浏览器配置（后台读取）"); err == nil {
 					res = r2
 				}
 			}
@@ -933,7 +936,7 @@ func (a *Engine) send(p *PreparedCall, secrets *[]string) (*CallResult, error) {
 		return nil, err
 	}
 	cookies, src = a.cookies(u)
-	r2, err := a.Call(t, method, u, headers, body, cookies, src+"，已自动重新登录")
+	r2, err := call(cookies, src+"，已自动重新登录")
 	if err != nil {
 		return nil, err
 	}
@@ -949,6 +952,10 @@ func (a *Engine) send(p *PreparedCall, secrets *[]string) (*CallResult, error) {
 }
 
 func (a *Engine) Call(t *Tool, method, u string, headers map[string]string, body string, cookies []Cookie, src string) (*CallResult, error) {
+	return a.callHTTP(t, method, u, headers, body, cookies, src, nil)
+}
+
+func (a *Engine) callHTTP(t *Tool, method, u string, headers map[string]string, body string, cookies []Cookie, src string, secrets *[]string) (*CallResult, error) {
 	ch, matched := CookieHeader(cookies, u)
 	res := &CallResult{URL: u, Method: method, ReqBody: body, CredSource: src}
 	for _, c := range matched {
@@ -984,14 +991,41 @@ func (a *Engine) Call(t *Tool, method, u string, headers map[string]string, body
 			}
 		}
 	}
+	// Recorded tools keep credential header names separately from replayable headers.
+	var siteHeaders []string
+	if secrets != nil && a.header != nil {
+		for _, name := range t.CredHeaders {
+			name = credential.HeaderKey(name)
+			if name == "cookie" || name == "authorization" || name == "proxy-authorization" || !credential.IsCredHeader(name) {
+				continue
+			}
+			if _, ok := req.Header[http.CanonicalHeaderKey(name)]; ok {
+				continue
+			}
+			value, err := a.header(u, name)
+			if err != nil || value == "" {
+				continue
+			}
+			req.Header.Set(name, value)
+			siteHeaders = append(siteHeaders, name)
+			RememberSecret(secrets, value)
+		}
+	}
+	origin := credential.Origin(u)
 	start := time.Now()
 	client, closeIdle := a.guard.Client(a.httpClient)
 	defer closeIdle()
 	client.CheckRedirect = func(r *http.Request, via []*http.Request) error {
-		if err := a.guard.CheckDestination(r.Context(), r.URL.String()); err != nil {
+		target := r.URL.String()
+		if err := a.guard.CheckDestination(r.Context(), target); err != nil {
 			return err
 		}
-		res.hops = append(res.hops, r.URL.String())
+		if len(siteHeaders) > 0 && credential.Origin(target) != origin {
+			for _, name := range siteHeaders {
+				r.Header.Del(name)
+			}
+		}
+		res.hops = append(res.hops, target)
 		if len(via) >= 10 {
 			return errors.New("重定向次数过多")
 		}

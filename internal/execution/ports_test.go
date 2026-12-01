@@ -158,6 +158,108 @@ func TestHTTPReloginPortAndSecondForbiddenException(t *testing.T) {
 		})
 	}
 }
+
+func TestHTTPReplaysSavedSiteHeaderAfterRelogin(t *testing.T) {
+	const target = "https://example.com/directory"
+	const configuredKey = "configured-test-api-key"
+	tokens := []string{"expired-test-site-token", "refreshed-test-site-token"}
+	var events []string
+	session := &loginSession{events: &events, bad: true}
+	reads, requests := 0, 0
+	engine := New(Options{
+		Vault:    &vault.Vault{},
+		Sessions: sessionPort{events: &events, session: session},
+		Cookies:  func(string) ([]Cookie, string) { return nil, "browser" },
+		Header: func(rawURL, name string) (string, error) {
+			if rawURL != target || name != "sso-epctoken" || reads >= len(tokens) {
+				t.Fatalf("unexpected site header lookup: %s %s", rawURL, name)
+			}
+			events = append(events, "header")
+			value := tokens[reads]
+			reads++
+			return value, nil
+		},
+		HTTPClient: &http.Client{Transport: executionTransport(func(r *http.Request) (*http.Response, error) {
+			if requests >= len(tokens) || r.Header.Get("sso-epctoken") != tokens[requests] {
+				t.Fatal("request did not use the current site header")
+			}
+			if r.Header.Get("X-API-Key") != configuredKey {
+				t.Fatal("explicit request header was overwritten")
+			}
+			requests++
+			res := response(http.StatusOK)
+			if requests == 1 {
+				res.Body = io.NopCloser(strings.NewReader("未登录"))
+			} else {
+				session.bad = false
+				res.Body = io.NopCloser(strings.NewReader(strings.Join(tokens, " ")))
+			}
+			return res, nil
+		})},
+	})
+	res, err := engine.Execute(&Tool{
+		Method:      http.MethodGet,
+		URL:         target,
+		Headers:     map[string]string{"X-API-Key": configuredKey},
+		CredHeaders: []string{"cookie", "Sso-Epctoken", "x-api-key"},
+	}, nil)
+	if err != nil || !res.Relogged || res.Status != http.StatusOK || requests != 2 {
+		t.Fatalf("result=%+v err=%v requests=%d", res, err, requests)
+	}
+	want := []string{"begin", "header", "classify", "login", "header", "classify"}
+	if !reflect.DeepEqual(events, want) {
+		t.Fatalf("order=%v want=%v", events, want)
+	}
+	for _, token := range tokens {
+		if strings.Contains(res.Body, token) {
+			t.Fatal("site header was not scrubbed from the result")
+		}
+	}
+}
+
+func TestHTTPReplayedSiteHeaderStaysWithinOrigin(t *testing.T) {
+	const token = "saved-test-site-token"
+	var events []string
+	requests := 0
+	engine := New(Options{
+		Vault:    &vault.Vault{},
+		Sessions: sessionPort{events: &events},
+		Cookies:  func(string) ([]Cookie, string) { return nil, "browser" },
+		Header:   func(string, string) (string, error) { return token, nil },
+		HTTPClient: &http.Client{Transport: executionTransport(func(r *http.Request) (*http.Response, error) {
+			requests++
+			switch r.URL.Path {
+			case "/directory", "/same-origin":
+				if r.Header.Get("Sso-Epctoken") != token {
+					t.Fatal("site header missing on the original origin")
+				}
+				res := response(http.StatusFound)
+				res.Header.Set("Location", "/same-origin")
+				if r.URL.Path == "/same-origin" {
+					res.Header.Set("Location", "https://example.com:444/other-origin")
+				}
+				return res, nil
+			case "/other-origin":
+				if r.Header.Get("Sso-Epctoken") != "" {
+					t.Fatal("site header followed the cross-origin redirect")
+				}
+				return response(http.StatusOK), nil
+			default:
+				t.Fatalf("unexpected destination: %s", r.URL)
+				return nil, nil
+			}
+		})},
+	})
+	res, err := engine.Execute(&Tool{
+		Method:      http.MethodGet,
+		URL:         "https://example.com/directory",
+		CredHeaders: []string{"sso-epctoken"},
+	}, nil)
+	if err != nil || res.Status != http.StatusOK || requests != 3 {
+		t.Fatalf("result=%+v err=%v requests=%d", res, err, requests)
+	}
+}
+
 func TestGuardAndPendingSessionFailBeforeCredentialOrTransportCallbacks(t *testing.T) {
 	for _, blocked := range []bool{true, false} {
 		events := []string{}
