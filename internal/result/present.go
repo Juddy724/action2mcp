@@ -42,10 +42,27 @@ func Present(cfg Config, res *Response) {
 	if res.Headers != nil {
 		ct = headerGet(res.Headers, "Content-Type")
 	}
+	if !cfg.WebSocket && res.Truncated && isJSONContentType(ct) {
+		res.Body = "null"
+		res.jsonLimit = &jsonLimit{reason: "response_body_limit"}
+		return
+	}
 	kind := htmlmd.ClassifyToolResult(ct, raw)
 	format := cfg.resultFormat()
 	detect := cfg.detectFailureEnabled()
 	httpStatusOK := res.Status < 400
+	if kind == htmlmd.ResultJSON || (!cfg.WebSocket && len(raw) > MaxHTTPBytes &&
+		(isJSONContentType(ct) || json.Valid([]byte(strings.TrimPrefix(raw, "\ufeff"))))) {
+		if detect && httpStatusOK {
+			if text, fail := detectJSONBusinessFailure(raw); fail {
+				res.Body, res.Error, res.Outcome = text, "", outcomeBusinessError
+			}
+		}
+		if !cfg.WebSocket && len(res.Body) > MaxHTTPBytes {
+			res.limitJSON(raw)
+		}
+		return
+	}
 
 	var view htmlmd.HTMLView
 	var cleanErr error
@@ -59,34 +76,21 @@ func Present(cfg Config, res *Response) {
 		cleaned = cleanErr == nil
 	}
 
-	if detect && httpStatusOK {
-		if kind == htmlmd.ResultHTML {
-			// Alert "is this the whole page?" must use the full document.
-			// A short selector excerpt would otherwise look like a failure
-			// even when the rest of the page has real content.
-			judgeView, judgeOK := view, cleaned
-			if format == resultFormatSelector && strings.TrimSpace(cfg.ResultSelector) != "" {
-				if full, err := htmlmd.CleanHTMLToMarkdown(raw, ""); err == nil {
-					judgeView, judgeOK = full, true
-				}
-			}
-			if msg, fail := detectHTMLAlertFailure(raw, judgeView, judgeOK); fail {
-				res.Body = "业务失败：" + msg
-				res.Error = ""
-				res.Outcome = outcomeBusinessError
-				return
+	if detect && httpStatusOK && kind == htmlmd.ResultHTML {
+		// Alert "is this the whole page?" must use the full document.
+		// A short selector excerpt would otherwise look like a failure
+		// even when the rest of the page has real content.
+		judgeView, judgeOK := view, cleaned
+		if format == resultFormatSelector && strings.TrimSpace(cfg.ResultSelector) != "" {
+			if full, err := htmlmd.CleanHTMLToMarkdown(raw, ""); err == nil {
+				judgeView, judgeOK = full, true
 			}
 		}
-		if kind == htmlmd.ResultJSON {
-			if text, fail := detectJSONBusinessFailure(raw); fail {
-				res.Body = text
-				res.Error = ""
-				res.Outcome = outcomeBusinessError
-				if !cfg.WebSocket {
-					res.Body = truncatePresented(res.Body, res)
-				}
-				return
-			}
+		if msg, fail := detectHTMLAlertFailure(raw, judgeView, judgeOK); fail {
+			res.Body = "业务失败：" + msg
+			res.Error = ""
+			res.Outcome = outcomeBusinessError
+			return
 		}
 	}
 
@@ -437,6 +441,7 @@ type Response struct {
 	Headers        map[string]string
 	Error, Outcome string
 	Truncated      bool
+	jsonLimit      *jsonLimit
 }
 
 const (

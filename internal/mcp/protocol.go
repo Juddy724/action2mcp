@@ -41,7 +41,9 @@ func ArgObject(v any) (map[string]any, error) {
 	return nil, fmt.Errorf("类型 %T", v)
 }
 
-var entryToolNames = []string{"list_packs", "load_pack", "unload_pack", "call_pack_tool"}
+const ReadResultTool = "read_tool_result"
+
+var entryToolNames = []string{"list_packs", "load_pack", "unload_pack", "call_pack_tool", ReadResultTool}
 
 func IsEntryTool(n string) bool {
 	for _, x := range entryToolNames {

@@ -1,6 +1,7 @@
 package result
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -136,8 +137,22 @@ func TestPresentSQLGuardAndWSSkip60KB(t *testing.T) {
 
 	httpRes := &Response{Status: 200, Body: raw, Headers: map[string]string{"Content-Type": "application/json"}}
 	Present(Config{}, httpRes)
-	if httpRes.Outcome != outcomeBusinessError || !httpRes.Truncated || !strings.HasPrefix(httpRes.Body, "业务失败：") || !strings.Contains(httpRes.Body, "…[已截断]") {
-		t.Fatalf("http json failure should keep the prefix and truncate: outcome=%s trunc=%v body=%s", httpRes.Outcome, httpRes.Truncated, httpRes.Body[:min(80, len(httpRes.Body))])
+	text, ok := httpRes.JSONEnvelope(false, func(s string) string { return s })
+	var limited struct {
+		Outcome      string   `json:"outcome"`
+		Truncated    bool     `json:"truncated"`
+		OmittedPaths []string `json:"omitted_paths"`
+		Data         struct {
+			Success *bool `json:"success"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(text), &limited); !ok || err != nil {
+		t.Fatalf("HTTP JSON failure should produce a JSON envelope: %v", err)
+	}
+	if limited.Outcome != outcomeBusinessError || !limited.Truncated ||
+		len(limited.OmittedPaths) != 1 || limited.OmittedPaths[0] != "/msg" ||
+		limited.Data.Success == nil || *limited.Data.Success {
+		t.Fatalf("HTTP JSON failure lost its business state: %s", text)
 	}
 
 	page := `<!DOCTYPE html><html><body><nav>导航不要</nav><main><h1>标题乙</h1><p>需要保留的正文</p></main></body></html>`
@@ -145,5 +160,34 @@ func TestPresentSQLGuardAndWSSkip60KB(t *testing.T) {
 	Present(Config{WebSocket: true}, wsHTML)
 	if strings.Contains(wsHTML.Body, "导航不要") || !strings.Contains(wsHTML.Body, "标题乙") || wsHTML.Truncated {
 		t.Fatalf("ws html: trunc=%v body=%s", wsHTML.Truncated, wsHTML.Body)
+	}
+}
+
+func TestPresentLongJSONArrayKeepsCompletePrefix(t *testing.T) {
+	entry := `{"id":9007199254740993,"text":"` + strings.Repeat("条目", 1000) + `"}`
+	res := &Response{Status: 200, Body: `{"meta":"保留","list":[` + strings.Repeat(entry+",", 15) + entry + `]}`}
+	Present(Config{}, res)
+	text, ok := res.JSONEnvelope(false, func(s string) string { return s })
+	var limited struct {
+		Truncated    bool     `json:"truncated"`
+		OmittedPaths []string `json:"omitted_paths"`
+		Data         struct {
+			Meta string            `json:"meta"`
+			List []json.RawMessage `json:"list"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(text), &limited); !ok || err != nil || len(text) > MaxHTTPBytes {
+		t.Fatalf("bounded JSON output is invalid: %v (size %d)", err, len(text))
+	}
+	if !limited.Truncated || limited.Data.Meta != "保留" || len(limited.OmittedPaths) != 1 || limited.OmittedPaths[0] != "/list" {
+		t.Fatalf("metadata or omitted path missing: %+v", limited.OmittedPaths)
+	}
+	if len(limited.Data.List) == 0 || len(limited.Data.List) >= 16 {
+		t.Fatalf("expected a prefix of the array, got %d items", len(limited.Data.List))
+	}
+	for _, item := range limited.Data.List {
+		if string(item) != entry {
+			t.Fatal("array element changed while fitting the result")
+		}
 	}
 }

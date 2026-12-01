@@ -28,6 +28,7 @@ import (
 type Repository interface {
 	ExposedMiddleware() ([]*mwconfig.Middleware, map[int64][]string)
 	ExposedTools() ([]*execution.Tool, error)
+	EnabledToolRevision(id int64) (int64, error)
 	GetSetting(key, def string) string
 	GetTool(id int64) (*execution.Tool, error)
 	ListMiddleware() ([]*mwconfig.Middleware, error)
@@ -56,6 +57,7 @@ type Server struct {
 	middlewares func() *mwtools.Service
 	approvals   func() *invoke.Gateway
 	flow        func() *flow.Executor
+	results     resultSnapshots
 }
 
 func New(o Options) *Server {
@@ -90,6 +92,17 @@ const instrTiered = "工具按「流程包」分组、按需加载（阶梯式�
 func formatMCPCallResult(prefix string, res *execution.CallResult, err error) (string, bool) {
 	if err != nil {
 		return prefix + "调用失败：" + err.Error(), true
+	}
+	if res != nil && res.JSONEnvelope {
+		body := res.Body
+		if prefix != "" {
+			var envelope map[string]json.RawMessage
+			if json.Unmarshal([]byte(body), &envelope) == nil && envelope != nil {
+				envelope["approval_note"], _ = json.Marshal(strings.TrimSpace(prefix))
+				body = string(execution.CompactJSON(envelope))
+			}
+		}
+		return body, res.Error != "" || res.Status >= 400 || (res.Outcome != "" && res.Outcome != execution.OutcomeSuccess)
 	}
 	if res != nil && res.Outcome != "" {
 		text := res.Body
@@ -337,7 +350,7 @@ func (a *Server) dispatchMCP(ctx context.Context, q rpcReq, mc *mcp.Call) (any, 
 				if name == "" {
 					return mcp.TextResult("请提供 tool（工具名，来自 load_pack 的返回结果）", true), nil
 				}
-				if mcp.IsEntryTool(name) {
+				if mcp.IsEntryTool(name) && name != mcp.ReadResultTool {
 					return mcp.TextResult(name+" 是入口工具，请直接调用它，不要通过 call_pack_tool。", true), nil
 				}
 				res, rerr := a.invokeTool(ctx, mc, name, args)
@@ -367,6 +380,9 @@ func (a *Server) dispatchMCP(ctx context.Context, q rpcReq, mc *mcp.Call) (any, 
 // a pack that is enabled in the console (being loaded in this session is NOT required). The console
 // toggle is the security boundary; load_pack only controls what is advertised in tools/list.
 func (a *Server) invokeTool(ctx context.Context, mc *mcp.Call, name string, args map[string]any) (any, *rpcErr) {
+	if name == mcp.ReadResultTool {
+		return a.readToolResult(mc, args), nil
+	}
 	client := "未知客户端"
 	if mc != nil && mc.Session != nil {
 		client = mc.Session.ClientName()
@@ -438,10 +454,19 @@ func (a *Server) invokeTool(ctx context.Context, mc *mcp.Call, name string, args
 		}
 		return mcp.TextResult(out, isErr), nil
 	}
-	res, err := a.engine().Send(prepared)
+	var res *execution.CallResult
+	var snapshot string
+	if mc != nil && mc.Session.HasID() {
+		res, snapshot, err = a.engine().SendWithJSONSnapshot(prepared)
+	} else {
+		res, err = a.engine().Send(prepared)
+	}
 	out, isErr := formatMCPCallResult(prefix, res, err)
 	if pending != nil {
 		a.approvals().Service().RecordResult(pending.Record.ID, out)
+	}
+	if snapshot != "" {
+		out = a.attachResultReference(mc, t, out, snapshot)
 	}
 	return mcp.TextResult(out, isErr), nil
 }
@@ -489,6 +514,10 @@ func (a *Server) recordedToolDefs(tools []*execution.Tool, packNames map[int64][
 
 // toolList is what tools/list returns for a session.
 func (a *Server) toolList(sess *mcp.Session) []map[string]any {
+	var resultTools []map[string]any
+	if a.results.has(sess) {
+		resultTools = []map[string]any{readResultToolDef()}
+	}
 	if a.Mode() == mcp.ModeFlat {
 		tools, _ := a.repo.ExposedTools()
 		list := a.recordedToolDefs(tools, a.packNamesByTool(), false)
@@ -496,9 +525,9 @@ func (a *Server) toolList(sess *mcp.Session) []map[string]any {
 		if a.analysis().Enabled() {
 			list = append(list, analysis.ToolDefs()...)
 		}
-		return list
+		return append(list, resultTools...)
 	}
-	list := entryToolDefs()
+	list := append(entryToolDefs(), resultTools...)
 	if sess == nil {
 		return list
 	}

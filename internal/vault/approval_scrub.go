@@ -50,18 +50,24 @@ const minExplicitSecretLen = 3
 const minConfigTokenLen = 3
 
 func ScrubSecretText(text string, vault *Vault, values []string) string {
-	return scrubSecretTextMin(text, vault, values, MinSecretScrubLen)
+	return scrubSecretTextMin(text, vault, values, MinSecretScrubLen, MaxScrubBytes)
 }
 
 func ScrubExplicitSecretText(text string, vault *Vault, values []string) string {
-	return scrubSecretTextMin(text, vault, values, minExplicitSecretLen)
+	return scrubSecretTextMin(text, vault, values, minExplicitSecretLen, MaxScrubBytes)
 }
 
-func scrubSecretTextMin(text string, vault *Vault, values []string, minLen int) string {
+// ScrubResultSnapshot scans before the result is divided into pages, so
+// credential matches can span a page boundary.
+func ScrubResultSnapshot(text string, vault *Vault, values []string) string {
+	return scrubSecretTextMin(text, vault, values, MinSecretScrubLen, MaxResultSnapshotBytes)
+}
+
+func scrubSecretTextMin(text string, vault *Vault, values []string, minLen, maxBytes int) string {
 	if text == "" {
 		return text
 	}
-	if len(text) > MaxScrubBytes {
+	if len(text) > maxBytes {
 		return Mask
 	}
 	if minLen < 1 {
@@ -119,21 +125,14 @@ func scrubSecretTextMin(text string, vault *Vault, values []string, minLen int) 
 	views := []view{{text, spans, 0}}
 	seen := map[string]bool{text: true}
 	var matches []approvalTextSpan
-	work := 0
+	work := len(text)
 	// Decode grammars independently: a percent sequence may be literal inside
 	// JSON, and '+' may be literal in a path. Search the bounded decoding graph
 	// so mixed and nested encodings do not require enumerating hex spellings.
 	//
-	// Each view is scanned once with Aho–Corasick (cost independent of the
-	// number of variants). The walk budget counts len(text) once per view,
-	// plus the existing depth / 128-view caps. Pathological inputs still
-	// fail closed.
+	// Charge unique views when queued to bound both decoding work and memory.
 	for at := 0; at < len(views); at++ {
 		current := views[at]
-		work += len(current.text)
-		if work > MaxDecodeWalkBytes {
-			return Mask
-		}
 		for _, hit := range matcher.Find(current.text) {
 			if hit.Start < 0 || hit.End > len(current.spans) || hit.Start >= hit.End {
 				continue
@@ -151,7 +150,8 @@ func scrubSecretTextMin(text string, vault *Vault, values []string, minLen int) 
 			if seen[next] {
 				continue
 			}
-			if current.depth >= MaxDecodeDepth || len(views) >= 128 {
+			work += len(next)
+			if work > MaxDecodeWalkBytes || current.depth >= MaxDecodeDepth || len(views) >= 128 {
 				// Never expose an encoding we stopped analyzing for resource limits.
 				return Mask
 			}
@@ -297,6 +297,10 @@ func approvalHex(text string, digits int) (rune, bool) {
 }
 
 func decodeApprovalText(text string, spans []approvalTextSpan, encoding approvalTextEncoding) (string, []approvalTextSpan) {
+	markers := [...]string{"%", "%+", "\\", "&"}
+	if !strings.ContainsAny(text, markers[encoding]) {
+		return text, spans
+	}
 	var out strings.Builder
 	positions := make([]approvalTextSpan, 0, len(text))
 	for i := 0; i < len(text); {

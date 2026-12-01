@@ -16,8 +16,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	_ "modernc.org/sqlite"
 )
@@ -161,6 +163,167 @@ func TestPresentJSONFailureViaMCP(t *testing.T) {
 	}
 	if !strings.Contains(text, "HTTP 200") || !strings.Contains(text, "still-ok") {
 		t.Fatalf("raw success path: %s", text)
+	}
+}
+
+func TestPresentLongJSONPreservesArticleMetadataViaMCP(t *testing.T) {
+	a := presentTestApp(t)
+	const secret = `generated-test"site\credential`
+	if err := a.vault.Upsert("present_test_token", "secret", secret, "", "test"); err != nil {
+		t.Fatal(err)
+	}
+	article := map[string]any{
+		"head": map[string]any{"code": 0},
+		"body": map[string]any{
+			"postsId":     int64(9007199254740993),
+			"title":       "发布设计文档",
+			"postVersion": 7,
+			"summary":     "说明 " + secret,
+			"content":     string(execution.CompactJSON(map[string]string{"text": strings.Repeat("章节 \"引用\" \\ 正文\n", 5000)})),
+		},
+	}
+	up := presentUpstream(t, 200, "application/json", string(execution.CompactJSON(article)))
+	savePresentTool(t, a, "long_article", "GET", up.URL, ToolConfig{}, nil)
+	text, isErr := invokePresent(t, a, "long_article", nil)
+	var out struct {
+		HTTPStatus   int      `json:"http_status"`
+		Truncated    bool     `json:"truncated"`
+		OmittedPaths []string `json:"omitted_paths"`
+		Data         struct {
+			Head struct {
+				Code *int `json:"code"`
+			} `json:"head"`
+			Body struct {
+				PostsID     int64           `json:"postsId"`
+				Title       string          `json:"title"`
+				PostVersion int             `json:"postVersion"`
+				Summary     string          `json:"summary"`
+				Content     json.RawMessage `json:"content"`
+			} `json:"body"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(text), &out); isErr || err != nil {
+		t.Fatalf("MCP must return parseable JSON text: isError=%v parse=%v", isErr, err)
+	}
+	if out.HTTPStatus != 200 || !out.Truncated || len(text) > execution.MaxResult {
+		t.Fatalf("unexpected status, size or truncation: status=%d bytes=%d truncated=%v", out.HTTPStatus, len(text), out.Truncated)
+	}
+	if len(out.OmittedPaths) != 1 || out.OmittedPaths[0] != "/body/content" || out.Data.Body.Content != nil {
+		t.Fatalf("large content was not omitted at its field boundary: paths=%v", out.OmittedPaths)
+	}
+	body := out.Data.Body
+	if out.Data.Head.Code == nil || *out.Data.Head.Code != 0 || body.PostsID != 9007199254740993 ||
+		body.Title != "发布设计文档" || body.PostVersion != 7 || body.Summary != "说明 "+vault.Mask {
+		t.Fatalf("article metadata or redaction lost: %+v", body)
+	}
+}
+
+func TestPresentJSONPastHTTPReadLimitViaMCP(t *testing.T) {
+	a := presentTestApp(t)
+	body := `{"content":"` + strings.Repeat("x", 4<<20) + `"}`
+	up := presentUpstream(t, 200, "application/json", body)
+	savePresentTool(t, a, "over_http_read_limit", "GET", up.URL, ToolConfig{}, nil)
+	text, isErr := invokePresent(t, a, "over_http_read_limit", nil)
+	var out struct {
+		HTTPStatus       int             `json:"http_status"`
+		Truncated        bool            `json:"truncated"`
+		TruncationReason string          `json:"truncation_reason"`
+		Data             json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(text), &out); isErr || err != nil {
+		t.Fatalf("read limit must return parseable JSON text: isError=%v parse=%v", isErr, err)
+	}
+	if out.HTTPStatus != 200 || !out.Truncated || out.TruncationReason != "response_body_limit" || string(out.Data) != "null" {
+		t.Fatalf("wrong result at the transport read limit: %s", text)
+	}
+}
+
+func TestPresentLongJSONCanReadFullFieldInSameMCPSession(t *testing.T) {
+	a := presentTestApp(t)
+	const secret = "test-credential-across-page-boundary"
+	if err := a.vault.Upsert("paging_test_secret", "secret", secret, "", "test"); err != nil {
+		t.Fatal(err)
+	}
+	const start = `{"text":"`
+	// Place the unmasked credential across a page boundary. The document
+	// also exceeds the single-result scrubbing budget.
+	leading := start + strings.Repeat("a", 8192-5-len(start))
+	ending := strings.Repeat("中文𠮷", 30000) + `"}`
+	content := leading + secret + ending
+	article := string(execution.CompactJSON(map[string]any{
+		"body": map[string]any{"content": content, "id": 283326},
+	}))
+	var upstreamCalls atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstreamCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, article)
+	}))
+	t.Cleanup(up.Close)
+	savePresentTool(t, a, "paged_article", http.MethodGet, up.URL, ToolConfig{}, nil)
+	srv := httptest.NewServer(a.Handler())
+	t.Cleanup(srv.Close)
+	client := &mcpTestClient{t: t, url: srv.URL + "/mcp"}
+	client.call("initialize", map[string]any{})
+	if has(client.toolNames(), mcp.ReadResultTool) {
+		t.Fatal("result tool should be listed only when this session can read a result")
+	}
+	text, isErr := client.tool("call_pack_tool", map[string]any{"tool": "paged_article"})
+	var initial struct {
+		ID        string `json:"result_id"`
+		Truncated bool   `json:"truncated"`
+	}
+	if err := json.Unmarshal([]byte(text), &initial); err != nil || isErr || initial.ID == "" || !initial.Truncated {
+		t.Fatalf("long result should offer a result ID: isError=%v parse=%v", isErr, err)
+	}
+	if !has(client.toolNames(), mcp.ReadResultTool) {
+		t.Fatal("result reader missing from discovery")
+	}
+	args := map[string]any{"result_id": initial.ID, "path": "/body/content"}
+	other := &mcpTestClient{t: t, url: srv.URL + "/mcp"}
+	other.call("initialize", map[string]any{})
+	if _, isErr := other.tool(mcp.ReadResultTool, args); !isErr {
+		t.Fatal("another session was able to read the retained result")
+	}
+	want := leading + vault.Mask + ending
+	var recovered strings.Builder
+	for offset := 0; ; {
+		args["offset"] = offset
+		text, isErr := client.tool("call_pack_tool", map[string]any{"tool": mcp.ReadResultTool, "arguments": args})
+		var page struct {
+			Chunk      string `json:"chunk"`
+			Format     string `json:"format"`
+			NextOffset *int   `json:"next_offset"`
+			TotalBytes int    `json:"total_bytes"`
+		}
+		if err := json.Unmarshal([]byte(text), &page); err != nil || isErr {
+			t.Fatalf("page at %d: isError=%v parse=%v", offset, isErr, err)
+		}
+		if len(text) > execution.MaxResult || !utf8.ValidString(page.Chunk) || page.Format != "text" || page.TotalBytes != len(want) {
+			t.Fatalf("invalid page metadata at %d: bytes=%d, total=%d, format=%q", offset, len(text), page.TotalBytes, page.Format)
+		}
+		recovered.WriteString(page.Chunk)
+		if page.NextOffset == nil {
+			break
+		}
+		if next := *page.NextOffset; next != offset+len(page.Chunk) || next <= offset || next >= len(want) {
+			t.Fatalf("invalid next offset: old=%d, next=%d", offset, next)
+		}
+		offset = *page.NextOffset
+	}
+	if recovered.String() != want || !json.Valid([]byte(recovered.String())) || upstreamCalls.Load() != 1 {
+		t.Fatalf("full document should be scrubbed and reconstructed from one upstream response: %d bytes, %d calls", recovered.Len(), upstreamCalls.Load())
+	}
+	packs, err := a.store.ListPacks()
+	if err != nil || len(packs) != 1 {
+		t.Fatalf("list test pack: %v", err)
+	}
+	packs[0].Enabled = false
+	if err := a.store.SavePack(packs[0]); err != nil {
+		t.Fatal(err)
+	}
+	if _, isErr := client.tool(mcp.ReadResultTool, args); !isErr {
+		t.Fatal("disabled tool still exposed its retained result")
 	}
 }
 

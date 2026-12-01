@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // ---------- parameter suggestions ----------
@@ -836,11 +837,14 @@ type CallResult struct {
 	Outcome     string            `json:"outcome,omitempty"`
 	Truncated   bool              `json:"truncated,omitempty"`
 	RowCount    int               `json:"row_count,omitempty"`
-	hops        []string
-	finalURL    string
+
+	JSONEnvelope bool `json:"-"`
+	hops         []string
+	finalURL     string
 }
 
 const MaxResult = result.MaxHTTPBytes
+const maxHTTPResponseBytes = 4 << 20
 
 // Execute runs the tool, attaching credentials from the browser profile at runtime. When the
 // site answers "not logged in" it logs in again automatically (per the site's 登录配置) and
@@ -854,6 +858,18 @@ func (a *Engine) Execute(t *Tool, args map[string]any) (*CallResult, error) {
 }
 
 func (a *Engine) Send(p *PreparedCall) (*CallResult, error) {
+	return a.sendPresented(p, nil)
+}
+
+// SendWithJSONSnapshot also returns the scrubbed, unabridged JSON when the
+// presentation budget omits part of a complete HTTP response.
+func (a *Engine) SendWithJSONSnapshot(p *PreparedCall) (*CallResult, string, error) {
+	var snapshot string
+	res, err := a.sendPresented(p, &snapshot)
+	return res, snapshot, err
+}
+
+func (a *Engine) sendPresented(p *PreparedCall, snapshot *string) (*CallResult, error) {
 	secrets := append([]string{}, p.secretValues...)
 	res, err := a.send(p, &secrets)
 	if err != nil {
@@ -861,9 +877,20 @@ func (a *Engine) Send(p *PreparedCall) (*CallResult, error) {
 	}
 	view := result.Response{Status: res.Status, Body: res.Body, Headers: res.Headers, Error: res.Error, Outcome: res.Outcome, Truncated: res.Truncated}
 	result.Present(result.Config{ResultFormat: p.presentCfg.ResultFormat, ResultSelector: p.presentCfg.ResultSelector, DetectFailure: p.presentCfg.DetectFailure, WebSocket: p.ws, SQLGuard: p.wsConfig.SqlGuardEnabled()}, &view)
+	originalBody, readLimited := res.Body, res.Truncated
 	res.Body, res.Error, res.Outcome, res.Truncated = view.Body, view.Error, view.Outcome, view.Truncated
-	if !(p.ws && p.wsConfig.SqlGuardEnabled() && res.Outcome == OutcomeSuccess) {
-		res.Body = a.ScrubApprovalText(res.Body, secrets)
+	scrub := func(text string) string { return a.ScrubApprovalText(text, secrets) }
+	if body, ok := view.JSONEnvelope(res.Relogged, scrub); ok {
+		res.Body, res.Truncated, res.JSONEnvelope = body, view.Truncated, true
+		if snapshot != nil && res.Truncated && !readLimited && res.Error == "" {
+			raw := strings.TrimSpace(strings.TrimPrefix(originalBody, "\ufeff"))
+			scrubbed := vault.ScrubResultSnapshot(raw, a.vault, secrets)
+			if len(scrubbed) <= vault.MaxResultSnapshotBytes && utf8.ValidString(scrubbed) && json.Valid([]byte(scrubbed)) {
+				*snapshot = scrubbed
+			}
+		}
+	} else if !(p.ws && p.wsConfig.SqlGuardEnabled() && res.Outcome == OutcomeSuccess) {
+		res.Body = scrub(res.Body)
 	}
 	res.ReqBody = a.ScrubApprovalText(res.ReqBody, secrets)
 	res.URL = a.ScrubApprovalText(res.URL, secrets)
@@ -960,6 +987,7 @@ func (a *Engine) callHTTP(t *Tool, method, u string, headers map[string]string, 
 	res := &CallResult{URL: u, Method: method, ReqBody: body, CredSource: src}
 	for _, c := range matched {
 		res.CookieNames = append(res.CookieNames, c.Name)
+		RememberCookieValue(secrets, c.Value)
 	}
 	var rb io.Reader
 	if body != "" && method != "GET" && method != "HEAD" {
@@ -986,6 +1014,7 @@ func (a *Engine) callHTTP(t *Tool, method, u string, headers map[string]string, 
 				if strings.Contains(ln, "csrf") || strings.Contains(ln, "xsrf") {
 					v, _ := url.QueryUnescape(c.Value)
 					req.Header.Set(h, v)
+					RememberCookieValue(secrets, v)
 					break
 				}
 			}
@@ -1038,7 +1067,11 @@ func (a *Engine) callHTTP(t *Tool, method, u string, headers map[string]string, 
 		return res, nil
 	}
 	defer resp.Body.Close()
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPResponseBytes+1))
+	if len(data) > maxHTTPResponseBytes {
+		data = data[:maxHTTPResponseBytes]
+		res.Truncated = true
+	}
 	res.Status = resp.StatusCode
 	if resp.Request != nil && resp.Request.URL != nil {
 		res.finalURL = resp.Request.URL.String()
@@ -1050,7 +1083,11 @@ func (a *Engine) callHTTP(t *Tool, method, u string, headers map[string]string, 
 		}
 		res.Headers[k] = resp.Header.Get(k)
 	}
-	res.Body = string(data)
+	if err != nil {
+		res.Error = err.Error()
+	} else {
+		res.Body = string(data)
+	}
 	return res, nil
 }
 

@@ -28,6 +28,9 @@ type Session struct {
 	lastSeen time.Time
 }
 
+// HasID reports whether this is a session with its own transport identity.
+func (s *Session) HasID() bool { return s != nil && s.id != "" }
+
 func (s *Session) LoadedIDs() map[int64]bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()

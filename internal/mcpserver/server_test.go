@@ -20,6 +20,7 @@ func (emptyRepository) ExposedMiddleware() ([]*mwconfig.Middleware, map[int64][]
 	return nil, nil
 }
 func (emptyRepository) ExposedTools() ([]*execution.Tool, error)        { return nil, nil }
+func (emptyRepository) EnabledToolRevision(int64) (int64, error)        { return 0, nil }
 func (r emptyRepository) GetSetting(key, def string) string             { return r.mode }
 func (emptyRepository) GetTool(int64) (*execution.Tool, error)          { return nil, nil }
 func (emptyRepository) ListMiddleware() ([]*mwconfig.Middleware, error) { return nil, nil }
