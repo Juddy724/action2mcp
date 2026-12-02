@@ -915,22 +915,596 @@ async function saveTool() {
 }
 
 // ---------- tools ----------
+const TOOLS_UI = {
+  tools: [],
+  packs: [],
+  dim: (() => { try { return localStorage.getItem('a2m_tools_dim') === 'host' ? 'host' : 'pack'; } catch { return 'pack'; } })(),
+  sel: 'ALL',
+  query: '',
+  filter: 'all',
+  sort: (() => { try { const v = localStorage.getItem('a2m_tools_sort'); return ['recent', 'name', 'method'].includes(v) ? v : 'recent'; } catch { return 'recent'; } })(),
+  selected: new Set(),
+  composing: false,
+};
+
+function toolIsWrite(t) {
+  const method = String((t && t.method) || '').toUpperCase();
+  let write = ['POST', 'PUT', 'PATCH', 'DELETE', 'WS'].includes(method);
+  if (method === 'FLOW' && t && t.approval === 'always') write = true;
+  if (t && t.config && t.config.sql_guard && t.config.sql_guard.enabled) write = false;
+  const op = String((t && t.config && t.config.op_kind) || '').toLowerCase();
+  if (op === 'read') write = false;
+  else if (op === 'write') write = true;
+  return write;
+}
+
+function toolHostGroup(t) {
+  if (String((t && t.method) || '').toUpperCase() === 'FLOW') {
+    return { key: '__FLOW__', label: '自定义编排 / 脚本', mono: false };
+  }
+  let h = hostOf(t && t.url);
+  if (!h && t && t.url) {
+    const m = String(t.url).match(/^https?:\/\/([^/?#]+)/i);
+    if (m) h = m[1];
+  }
+  if (h) return { key: h, label: h, mono: true };
+  return { key: '__OTHER__', label: '其他地址 / 变量域名', mono: false };
+}
+
+function toolMatchQuery(t, q) {
+  if (!q) return true;
+  const s = q.toLowerCase();
+  const hg = toolHostGroup(t);
+  return (
+    String(t.name || '').toLowerCase().includes(s) ||
+    String(t.title || '').toLowerCase().includes(s) ||
+    String(t.description || '').toLowerCase().includes(s) ||
+    String(t.url || '').toLowerCase().includes(s) ||
+    hg.label.toLowerCase().includes(s) ||
+    (t.packs || []).some(p => String(p).toLowerCase().includes(s)) ||
+    (t.params || []).some(p => String(p.name || '').toLowerCase().includes(s))
+  );
+}
+
+function toolMatchFilter(t, f) {
+  if (f === 'write') return toolIsWrite(t);
+  if (f === 'approval') return t.approval === 'always';
+  if (f === 'flow') return String(t.method || '').toUpperCase() === 'FLOW';
+  return true;
+}
+
+function toolSortCompare(a, b, mode) {
+  if (mode === 'name') return String(a.name || '').localeCompare(String(b.name || ''));
+  if (mode === 'method') {
+    const mc = String(a.method || '').localeCompare(String(b.method || ''));
+    return mc !== 0 ? mc : String(a.name || '').localeCompare(String(b.name || ''));
+  }
+  const ta = String(a.updated_at || a.created_at || '');
+  const tb = String(b.updated_at || b.created_at || '');
+  if (ta !== tb) return tb.localeCompare(ta);
+  return (b.id || 0) - (a.id || 0);
+}
+
+function toolSubtitle(t) {
+  if (t.description) return t.description;
+  if (String(t.method || '').toUpperCase() === 'FLOW') {
+    const steps = (t.config && t.config.flow && t.config.flow.steps) || [];
+    if (steps.length === 1 && steps[0].kind === 'script') return `自定义脚本（${runtimeDisplayLabel(steps[0].runtime)}）`;
+    if (steps.length > 0) return `编排 ${steps.length} 个节点：${steps.map(s => s.id || s.tool_name || s.kind).join(' → ')}`;
+    return t.url || 'flow://custom';
+  }
+  return t.url || '（暂无用途说明）';
+}
+
+function toolsDirectoryEntries() {
+  const { tools, packs, dim } = TOOLS_UI;
+  if (dim === 'pack') {
+    const countMap = new Map();
+    for (const t of tools) {
+      for (const pn of (t.packs || [])) countMap.set(pn, (countMap.get(pn) || 0) + 1);
+    }
+    return packs.map(p => ({
+      key: p.name,
+      label: p.name,
+      count: countMap.get(p.name) || 0,
+      enabled: !!p.enabled,
+      mono: false,
+    }));
+  }
+  const map = new Map();
+  for (const t of tools) {
+    const g = toolHostGroup(t);
+    const cur = map.get(g.key);
+    if (cur) cur.count++;
+    else map.set(g.key, { key: g.key, label: g.label, count: 1, mono: g.mono });
+  }
+  return [...map.values()].sort((a, b) => {
+    const as = a.key.startsWith('__') ? 1 : 0;
+    const bs = b.key.startsWith('__') ? 1 : 0;
+    if (as !== bs) return as - bs;
+    if (b.count !== a.count) return b.count - a.count;
+    return a.label.localeCompare(b.label);
+  });
+}
+
+function syncToolsSelectionValid() {
+  const idSet = new Set(TOOLS_UI.tools.map(t => t.id));
+  for (const id of [...TOOLS_UI.selected]) {
+    if (!idSet.has(id)) TOOLS_UI.selected.delete(id);
+  }
+  if (TOOLS_UI.sel !== 'ALL' && TOOLS_UI.sel !== 'UNPACKED') {
+    const entries = toolsDirectoryEntries();
+    if (!entries.some(e => e.key === TOOLS_UI.sel)) TOOLS_UI.sel = 'ALL';
+  }
+}
+
 async function pageTools(app) {
-  const tools = await api('GET', '/api/tools');
-  app.innerHTML = `<div class="sec-head" style="margin-top:0;margin-bottom:16px">
-    <h2 style="margin:0">工具 <span class="muted small" style="font-weight:400">共 ${tools.length} 个。工具要放进「已开启」的流程包，AI 才能看到。</span></h2>
+  const [tools, packs] = await Promise.all([api('GET', '/api/tools'), api('GET', '/api/packs')]);
+  TOOLS_UI.tools = tools || [];
+  TOOLS_UI.packs = packs || [];
+  syncToolsSelectionValid();
+
+  if (TOOLS_UI.tools.length === 0) {
+    app.innerHTML = `<div class="tools-top">
+      <h2>工具 <span class="muted small" style="font-weight:400">共 0 个。工具要放进「已开启」的流程包，AI 才能看到。</span></h2>
+      <div class="row"><button type="button" class="pri" onclick="openCustomToolEditor()">＋ 新建自定义工具</button></div>
+    </div>
+    <div class="card empty">还没有工具。可以去「录制」页抓包生成，或点击右上角「＋ 新建自定义工具」创建脚本或编排工具。</div>`;
+    return;
+  }
+
+  app.innerHTML = `<div class="tools-top">
+    <h2>工具 <span class="muted small" style="font-weight:400">共 ${TOOLS_UI.tools.length} 个。工具要放进「已开启」的流程包，AI 才能看到。</span></h2>
     <div class="row">
       <button type="button" class="pri" onclick="openCustomToolEditor()">＋ 新建自定义工具</button>
     </div>
   </div>
-  ${tools.length === 0 ? '<div class="card empty">还没有工具。可以去「录制」页抓包生成，或点击右上角「＋ 新建自定义工具」创建脚本或编排工具。</div>' :
-  tools.map(t => `<div class="card"><div class="row">
-    <div class="grow"><b class="mono" style="font-size:15px">${esc(t.name)}</b> <span>${esc(t.title)}</span>
-      <div class="muted small">${esc(t.description || '（没有用途说明，建议补充，AI 会更会用）')}</div>
-      <div class="small" style="margin-top:4px">${toolBadgeAndTarget(t)}</div>
-      <div class="small muted" style="margin-top:4px">参数：${t.params.length ? t.params.map(p => `<code>${esc(p.name)}</code>`).join(' ') : '无'}　·　流程包：${(t.packs || []).length ? t.packs.map(esc).join('、') : '<span style="color:var(--amber)">未加入任何流程包</span>'}</div></div>
-    <button type="button" class="pri" onclick="testTool(${t.id})">▶ 测试</button><button type="button" onclick="editTool(${t.id})">编辑</button>${isWSGuardTool(t) ? `<button type="button" onclick="convertToolToMW(${t.id})">转为 SQL 控制台</button>` : ''}<button type="button" class="danger" onclick="delTool(${t.id})">删除</button></div></div>`).join('')}`;
+  <div class="tools-layout">
+    <aside id="tools-side" class="tools-side" aria-label="工具分类"></aside>
+    <section class="tools-main" aria-label="工具列表">
+      <div class="tools-toolbar">
+        <div class="tools-search-wrap">
+          <label for="tools-search" class="visually-hidden">搜索工具</label>
+          <span class="tools-search-ico" aria-hidden="true">🔍</span>
+          <input id="tools-search" type="search" value="${esc(TOOLS_UI.query)}" placeholder="搜索工具名、标题、路径、参数…">
+          <kbd class="tools-search-kbd" aria-hidden="true">/</kbd>
+        </div>
+        <div id="tools-filter-chips" class="tools-fchips" role="group" aria-label="按类型筛选">
+          <button type="button" class="tools-fchip" data-filter="all" aria-pressed="${TOOLS_UI.filter === 'all'}">全部</button>
+          <button type="button" class="tools-fchip" data-filter="write" aria-pressed="${TOOLS_UI.filter === 'write'}">写操作</button>
+          <button type="button" class="tools-fchip" data-filter="approval" aria-pressed="${TOOLS_UI.filter === 'approval'}">需审批</button>
+          <button type="button" class="tools-fchip" data-filter="flow" aria-pressed="${TOOLS_UI.filter === 'flow'}">FLOW 编排</button>
+        </div>
+        <label for="tools-sort" class="visually-hidden">排序方式</label>
+        <select id="tools-sort" class="tools-sort">
+          <option value="recent" ${TOOLS_UI.sort === 'recent' ? 'selected' : ''}>最近更新优先</option>
+          <option value="name" ${TOOLS_UI.sort === 'name' ? 'selected' : ''}>按标识 A-Z</option>
+          <option value="method" ${TOOLS_UI.sort === 'method' ? 'selected' : ''}>按请求类型</option>
+        </select>
+      </div>
+      <div id="tools-batch" class="tools-batch" hidden></div>
+      <div id="tools-body"></div>
+    </section>
+  </div>`;
+
+  const search = $('#tools-search');
+  search.addEventListener('compositionstart', () => { TOOLS_UI.composing = true; });
+  search.addEventListener('compositionend', () => {
+    TOOLS_UI.composing = false;
+    TOOLS_UI.query = search.value.trim();
+    renderToolsBody();
+  });
+  search.addEventListener('input', () => {
+    if (TOOLS_UI.composing) return;
+    TOOLS_UI.query = search.value.trim();
+    renderToolsBody();
+  });
+  $('#tools-filter-chips').addEventListener('click', e => {
+    const btn = e.target.closest('button[data-filter]');
+    if (!btn) return;
+    TOOLS_UI.filter = btn.dataset.filter;
+    renderToolsBody();
+  });
+  $('#tools-sort').addEventListener('change', e => {
+    TOOLS_UI.sort = e.target.value;
+    try { localStorage.setItem('a2m_tools_sort', TOOLS_UI.sort); } catch { }
+    renderToolsBody();
+  });
+  $('#tools-side').addEventListener('click', e => {
+    const dimBtn = e.target.closest('button[data-dim]');
+    if (dimBtn) {
+      TOOLS_UI.dim = dimBtn.dataset.dim === 'host' ? 'host' : 'pack';
+      TOOLS_UI.sel = 'ALL';
+      try { localStorage.setItem('a2m_tools_dim', TOOLS_UI.dim); } catch { }
+      renderToolsBody();
+      return;
+    }
+    const navBtn = e.target.closest('button[data-nav-key]');
+    if (navBtn) {
+      TOOLS_UI.sel = navBtn.dataset.navKey;
+      renderToolsBody();
+    }
+  });
+  $('#tools-body').addEventListener('click', e => {
+    const packBtn = e.target.closest('button[data-pack-jump]');
+    if (packBtn) {
+      TOOLS_UI.dim = 'pack';
+      TOOLS_UI.sel = packBtn.dataset.packJump;
+      try { localStorage.setItem('a2m_tools_dim', 'pack'); } catch { }
+      renderToolsBody();
+      return;
+    }
+    const popBtn = e.target.closest('.tools-more-list button');
+    if (popBtn) {
+      const pop = popBtn.closest('[popover]');
+      if (pop && pop.hidePopover) { try { pop.hidePopover(); } catch { } }
+    }
+  });
+
+  renderToolsBody();
 }
+
+function toolsCurrentVisible() {
+  const { tools, dim, sel, query, filter, sort } = TOOLS_UI;
+  return tools.filter(t => {
+    if (sel === 'UNPACKED' && (t.packs || []).length > 0) return false;
+    if (sel !== 'ALL' && sel !== 'UNPACKED') {
+      if (dim === 'pack' && !(t.packs || []).includes(sel)) return false;
+      if (dim === 'host' && toolHostGroup(t).key !== sel) return false;
+    }
+    return toolMatchQuery(t, query) && toolMatchFilter(t, filter);
+  }).sort((a, b) => toolSortCompare(a, b, sort));
+}
+
+function renderToolsBody() {
+  const side = $('#tools-side');
+  const body = $('#tools-body');
+  const batch = $('#tools-batch');
+  if (!side || !body || !batch) return;
+
+  const { tools, dim, sel, selected } = TOOLS_UI;
+  const unpackedCount = tools.filter(t => !(t.packs || []).length).length;
+  const entries = toolsDirectoryEntries();
+
+  side.innerHTML = `
+    <div class="tools-seg" role="group" aria-label="目录分组维度">
+      <button type="button" data-dim="pack" aria-pressed="${dim === 'pack'}">按流程包</button>
+      <button type="button" data-dim="host" aria-pressed="${dim === 'host'}">按站点</button>
+    </div>
+    <button type="button" class="tools-nav-item" data-nav-key="ALL" ${sel === 'ALL' ? 'aria-current="true"' : ''}>
+      <span class="tools-nav-name">全部工具</span>
+      <span class="tools-nav-cnt">${tools.length}</span>
+    </button>
+    <button type="button" class="tools-nav-item warn" data-nav-key="UNPACKED" ${sel === 'UNPACKED' ? 'aria-current="true"' : ''}>
+      <span class="tools-nav-name">⚠ 未加入流程包</span>
+      <span class="tools-nav-cnt">${unpackedCount}</span>
+    </button>
+    <div class="tools-side-sep" role="separator"></div>
+    <div class="tools-side-label">${dim === 'pack' ? `流程包目录（${entries.length}）` : `目标站点 / 引擎（${entries.length}）`}</div>
+    ${entries.length === 0 ? '<div class="muted small" style="padding:6px 8px">暂无分组</div>' : entries.map(it => `
+      <button type="button" class="tools-nav-item" data-nav-key="${esc(it.key)}" ${sel === it.key ? 'aria-current="true"' : ''} title="${esc(it.label)}">
+        ${dim === 'pack' ? `<span class="tools-pack-dot ${it.enabled ? '' : 'off'}" aria-hidden="true"></span>` : ''}
+        <span class="tools-nav-name ${it.mono ? 'mono' : ''}" style="${it.mono ? 'font-size:12px' : ''}">${esc(it.label)}</span>
+        <span class="tools-nav-cnt">${it.count}</span>
+      </button>
+    `).join('')}`;
+
+  document.querySelectorAll('#tools-filter-chips button[data-filter]').forEach(btn => {
+    btn.setAttribute('aria-pressed', String(btn.dataset.filter === TOOLS_UI.filter));
+  });
+
+  const visible = toolsCurrentVisible();
+  const selCount = selected.size;
+  const activePack = dim === 'pack' && sel !== 'ALL' && sel !== 'UNPACKED'
+    ? TOOLS_UI.packs.find(p => p.name === sel)
+    : null;
+  const removableInPack = activePack
+    ? [...selected].filter(id => (activePack.tool_ids || []).includes(id)).length
+    : 0;
+
+  if (selCount > 0) {
+    batch.hidden = false;
+    batch.innerHTML = `
+      <span>已选 <b>${selCount}</b> 个工具</span>
+      <button type="button" class="sm pri" onclick="openBatchPackModal()">加入流程包</button>
+      ${removableInPack > 0 ? `<button type="button" class="sm" onclick="batchRemoveFromCurrentPack()">从「${esc(activePack.name)}」移除（${removableInPack}）</button>` : ''}
+      <button type="button" class="sm" onclick="openBatchApprovalModal()">修改审批</button>
+      <button type="button" class="sm danger" onclick="batchDeleteTools()">删除</button>
+      <button type="button" class="sm tools-batch-cancel" onclick="clearToolsSelection()">取消选择</button>`;
+  } else {
+    batch.hidden = true;
+    batch.innerHTML = '';
+  }
+
+  const currentEntry = entries.find(e => e.key === sel);
+  const currentLabel = sel === 'ALL' ? '全部工具' : (sel === 'UNPACKED' ? '未加入流程包' : (currentEntry ? currentEntry.label : sel));
+
+  if (visible.length === 0) {
+    body.innerHTML = `<div class="empty" style="padding:36px 20px">
+      <div>当前「${esc(currentLabel)}」下没有匹配的工具</div>
+      <div style="margin-top:10px"><button type="button" class="sm" onclick="resetToolsFilters()">清除筛选条件</button></div>
+    </div>`;
+    return;
+  }
+
+  const checkedVis = visible.filter(t => selected.has(t.id)).length;
+  const allChecked = checkedVis > 0 && checkedVis === visible.length;
+  const someChecked = checkedVis > 0 && checkedVis < visible.length;
+
+  body.innerHTML = `
+    <div tabindex="0" role="region" aria-labelledby="tools-table-caption" class="tools-table-wrap">
+      <table class="tools-table">
+        <caption id="tools-table-caption" class="visually-hidden">工具列表</caption>
+        <thead>
+          <tr>
+            <th scope="col" style="width:36px"><input type="checkbox" id="tools-check-all" aria-label="全选当前列表中的工具" ${allChecked ? 'checked' : ''} onchange="toggleAllVisibleTools(this.checked)"></th>
+            <th scope="col" style="width:74px">类型</th>
+            <th scope="col">工具与说明</th>
+            <th scope="col" style="width:200px">所属流程包</th>
+            <th scope="col" style="width:130px">状态</th>
+            <th scope="col" style="width:168px;text-align:right">操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${visible.map(t => {
+            const chk = selected.has(t.id);
+            const isW = toolIsWrite(t);
+            const isApp = t.approval === 'always';
+            const sub = toolSubtitle(t);
+            const pCnt = (t.params || []).length;
+            const hasTitle = t.title && t.title.trim() && t.title.trim() !== t.name;
+            const statusHtml = [
+              isW ? '<span class="badge tools-st-write">写操作</span>' : '',
+              isApp ? '<span class="badge tools-st-approval">需审批</span>' : '',
+            ].filter(Boolean).join(' ') || '<span class="muted small">只读</span>';
+            return `<tr class="${chk ? 'checked' : ''}">
+              <td><input type="checkbox" aria-label="选择 ${esc(t.name)}" ${chk ? 'checked' : ''} onchange="toggleOneTool(${t.id}, this.checked)"></td>
+              <td data-label="类型">${toolTypeBadge(t)}</td>
+              <th scope="row" class="tools-main-cell">
+                <div class="tools-title-line">
+                  <span class="tools-title-txt">${esc(hasTitle ? t.title : t.name)}</span>
+                  ${hasTitle ? `<span class="tools-code mono">${esc(t.name)}</span>` : ''}
+                  ${pCnt ? `<span class="tools-param-cnt" title="业务参数数量">${pCnt} 参</span>` : ''}
+                </div>
+                <div class="tools-desc" title="${esc(sub + (t.url ? '\n' + t.url : ''))}">${esc(sub)}</div>
+              </th>
+              <td data-label="所属流程包">
+                <div class="tools-packs-cell">
+                  ${(t.packs || []).length
+                    ? t.packs.map(p => `<button type="button" class="tools-pack-tag ${p === sel ? 'active' : ''}" data-pack-jump="${esc(p)}" title="点击仅看「${esc(p)}」的工具">${esc(p)}</button>`).join('')
+                    : '<span class="badge tools-st-unpacked">未加入流程包</span>'}
+                </div>
+              </td>
+              <td data-label="状态">${statusHtml}</td>
+              <td>
+                <div class="tools-row-actions">
+                  <button type="button" class="sm pri" aria-label="测试 ${esc(t.name)}" onclick="testTool(${t.id})">▶ 测试</button>
+                  <button type="button" class="sm" aria-label="编辑 ${esc(t.name)}" onclick="editTool(${t.id})">编辑</button>
+                  <button type="button" class="sm" popovertarget="tool-more-${t.id}" aria-label="更多操作 ${esc(t.name)}">⋯</button>
+                  <div id="tool-more-${t.id}" popover="auto" class="tools-more-pop">
+                    <div class="tools-more-list">
+                      <button type="button" onclick="copyToolName(${JSON.stringify(t.name).replace(/"/g, '&quot;')})">复制工具标识</button>
+                      <button type="button" onclick="openBatchPackModal(${t.id})">调整所属流程包</button>
+                      <button type="button" onclick="setToolsApproval([${t.id}], '${isApp ? 'off' : 'always'}')">${isApp ? '关闭审批' : '开启审批'}</button>
+                      ${isWSGuardTool(t) ? `<button type="button" onclick="convertToolToMW(${t.id})">转为 SQL 控制台</button>` : ''}
+                      <hr>
+                      <button type="button" class="danger" onclick="delTool(${t.id})">删除工具</button>
+                    </div>
+                  </div>
+                </div>
+              </td>
+            </tr>`;
+          }).join('')}
+        </tbody>
+      </table>
+    </div>
+    <div class="tools-foot" aria-live="polite">
+      <span>当前分类：<b>${esc(currentLabel)}</b> · 显示 ${visible.length} / ${tools.length} 个工具</span>
+      <span>按 <code>/</code> 快速聚焦搜索 · 勾选工具可批量归包或改审批</span>
+    </div>`;
+
+  const checkAll = $('#tools-check-all');
+  if (checkAll) checkAll.indeterminate = someChecked;
+}
+
+function toggleOneTool(id, on) {
+  if (on) TOOLS_UI.selected.add(id); else TOOLS_UI.selected.delete(id);
+  renderToolsBody();
+}
+function toggleAllVisibleTools(on) {
+  for (const t of toolsCurrentVisible()) {
+    if (on) TOOLS_UI.selected.add(t.id); else TOOLS_UI.selected.delete(t.id);
+  }
+  renderToolsBody();
+}
+function clearToolsSelection() {
+  TOOLS_UI.selected.clear();
+  renderToolsBody();
+}
+function resetToolsFilters() {
+  TOOLS_UI.sel = 'ALL';
+  TOOLS_UI.query = '';
+  TOOLS_UI.filter = 'all';
+  const s = $('#tools-search');
+  if (s) s.value = '';
+  renderToolsBody();
+}
+
+async function copyToolName(name) {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(name);
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = name;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    }
+    toast('已复制工具标识：' + name);
+  } catch {
+    toast('复制失败，请手动复制：' + name, 4000);
+  }
+}
+
+function openBatchPackModal(singleId) {
+  const isSingle = singleId !== undefined && singleId !== null;
+  const ids = isSingle ? [singleId] : [...TOOLS_UI.selected];
+  if (!ids.length) { toast('请先勾选工具'); return; }
+  const singleTool = isSingle ? TOOLS_UI.tools.find(t => t.id === singleId) : null;
+  const title = isSingle
+    ? `调整「${esc(singleTool ? singleTool.name : '#' + singleId)}」所属流程包`
+    : `将 ${ids.length} 个工具加入流程包`;
+
+  openModal(`<h2>${title}</h2>
+    <div class="pick-list">
+      ${TOOLS_UI.packs.map(p => {
+        const checked = isSingle && (p.tool_ids || []).includes(singleId);
+        return `<label class="chk"><input type="checkbox" class="bp-pack" value="${p.id}" ${checked ? 'checked' : ''}>
+          <div><b>${esc(p.name)}</b> ${p.enabled ? '<span class="badge" style="background:#dcfce7;color:#15803d">已开启</span>' : '<span class="badge">已关闭</span>'}
+          <span class="muted small"> · ${(p.tool_ids || []).length} 个工具</span></div></label>`;
+      }).join('') || '<div class="muted small">还没有流程包，可在下方直接新建一个。</div>'}
+    </div>
+    <div class="row" style="margin-top:12px">
+      <label for="bp-new-pack" class="small muted">新建流程包（可选）</label>
+      <input id="bp-new-pack" class="grow" placeholder="输入新流程包名称，如：17work文档操作包">
+    </div>
+    <div class="row" style="justify-content:flex-end;margin-top:16px">
+      <button type="button" onclick="closeModal()">取消</button>
+      <button type="button" class="pri" onclick="confirmBatchPackModal(${isSingle ? singleId : 'null'})">确定保存</button>
+    </div>`);
+}
+
+async function confirmBatchPackModal(singleId) {
+  const isSingle = singleId !== null && singleId !== undefined;
+  const ids = isSingle ? [singleId] : [...TOOLS_UI.selected];
+  const wantPackIds = new Set([...document.querySelectorAll('#modal-body .bp-pack:checked')].map(el => +el.value));
+  const newName = ($('#bp-new-pack') && $('#bp-new-pack').value || '').trim();
+  if (!isSingle && wantPackIds.size === 0 && !newName) {
+    toast('请至少选择一个目标流程包或填写新流程包名称');
+    return;
+  }
+  try {
+    for (const p of TOOLS_UI.packs) {
+      const want = wantPackIds.has(p.id);
+      if (isSingle) {
+        const has = (p.tool_ids || []).includes(singleId);
+        if (want && !has) await api('POST', `/api/packs/${p.id}/tools`, { ids: [singleId] });
+        if (!want && has) await api('DELETE', `/api/packs/${p.id}/tools/${singleId}`);
+      } else if (want) {
+        await api('POST', `/api/packs/${p.id}/tools`, { ids });
+      }
+    }
+    if (newName) {
+      await api('POST', '/api/packs', { name: newName, description: '', enabled: true, tool_ids: ids });
+    }
+    closeModal();
+    if (!isSingle) TOOLS_UI.selected.clear();
+    toast(isSingle ? '已更新所属流程包' : `已处理 ${ids.length} 个工具的流程包归属`);
+    await refreshStatus();
+    render();
+  } catch (e) {
+    toast('操作失败：' + e.message, 5000);
+  }
+}
+
+async function batchRemoveFromCurrentPack() {
+  const p = TOOLS_UI.packs.find(x => x.name === TOOLS_UI.sel);
+  if (!p) return;
+  const ids = [...TOOLS_UI.selected].filter(id => (p.tool_ids || []).includes(id));
+  if (!ids.length) return;
+  if (!confirm(`确定从流程包「${p.name}」移除这 ${ids.length} 个工具？（工具本身不会被删除）`)) return;
+  try {
+    for (const id of ids) {
+      await api('DELETE', `/api/packs/${p.id}/tools/${id}`);
+      TOOLS_UI.selected.delete(id);
+    }
+    toast(`已从「${p.name}」移除 ${ids.length} 个工具`);
+    await refreshStatus();
+    render();
+  } catch (e) {
+    toast('移除失败：' + e.message, 5000);
+  }
+}
+
+function openBatchApprovalModal() {
+  const ids = [...TOOLS_UI.selected];
+  if (!ids.length) { toast('请先勾选工具'); return; }
+  openModal(`<h2>批量修改审批模式（已选 ${ids.length} 个工具）</h2>
+    <div class="mode-opts" style="margin-top:12px">
+      <label class="mode-opt"><input type="radio" name="batch-app" value="always" checked>
+        <div><b>每次都审批</b><br><span class="muted small">AI 调用前必须写明操作说明，并在控制台确认后才执行。</span></div></label>
+      <label class="mode-opt"><input type="radio" name="batch-app" value="off">
+        <div><b>不审批</b><br><span class="muted small">AI 调用时直接执行（部分带特殊护栏的工具若不允许关闭审批会被后端跳过）。</span></div></label>
+    </div>
+    <div class="row" style="justify-content:flex-end;margin-top:16px">
+      <button type="button" onclick="closeModal()">取消</button>
+      <button type="button" class="pri" onclick="confirmBatchApprovalModal()">应用到已选工具</button>
+    </div>`);
+}
+
+async function confirmBatchApprovalModal() {
+  const checked = document.querySelector('input[name="batch-app"]:checked');
+  const mode = checked ? checked.value : 'always';
+  closeModal();
+  await setToolsApproval([...TOOLS_UI.selected], mode);
+}
+
+async function setToolsApproval(ids, mode) {
+  if (!ids || !ids.length) return;
+  let ok = 0;
+  const errs = [];
+  for (const id of ids) {
+    try {
+      const d = await api('GET', '/api/tools/' + id);
+      const t = d.tool;
+      if (!t) continue;
+      t.approval = mode;
+      await api('PUT', '/api/tools/' + id, t);
+      ok++;
+    } catch (e) {
+      errs.push(e.message);
+    }
+  }
+  if (errs.length) {
+    toast(`成功更新 ${ok} 个，失败 ${errs.length} 个：${errs[0]}`, 5000);
+  } else {
+    toast(`已将 ${ok} 个工具设为「${mode === 'always' ? '每次都审批' : '不审批'}」`);
+    if (ids.length > 1) TOOLS_UI.selected.clear();
+  }
+  await refreshStatus();
+  render();
+}
+
+async function batchDeleteTools() {
+  const ids = [...TOOLS_UI.selected];
+  if (!ids.length) return;
+  const names = ids.slice(0, 3).map(id => {
+    const t = TOOLS_UI.tools.find(x => x.id === id);
+    return t ? t.name : '#' + id;
+  });
+  const preview = names.join('、') + (ids.length > 3 ? ` 等 ${ids.length} 个` : '');
+  if (!confirm(`确定删除选中的 ${ids.length} 个工具（${preview}）？此操作不可撤销。`)) return;
+  let ok = 0;
+  const errs = [];
+  for (const id of ids) {
+    try {
+      await api('DELETE', '/api/tools/' + id);
+      TOOLS_UI.selected.delete(id);
+      ok++;
+    } catch (e) {
+      errs.push(e.message);
+    }
+  }
+  if (errs.length) toast(`已删除 ${ok} 个，失败 ${errs.length} 个：${errs[0]}`, 5000);
+  else toast(`已删除 ${ok} 个工具`);
+  await refreshStatus();
+  render();
+}
+
 function isWSGuardTool(t) {
   return String(t.method || '').toUpperCase() === 'WS' && t.config && t.config.sql_guard && t.config.sql_guard.enabled;
 }
@@ -1342,7 +1916,20 @@ async function importFile(inp) {
 async function clearCreds() { if (!confirm('清除本地登录态快照？（专用浏览器里的登录不受影响）')) return; await api('DELETE', '/api/credentials'); render(); }
 
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape') closeModal();
+  const modal = $('#modal');
+  const modalOpen = modal && !modal.classList.contains('hidden');
+  if (e.key === 'Escape') {
+    if (modalOpen) closeModal();
+    return;
+  }
+  if (e.key === '/' && ROUTE === 'tools' && !modalOpen && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    const ae = document.activeElement;
+    const tag = ae ? ae.tagName : '';
+    if (!['INPUT', 'TEXTAREA', 'SELECT'].includes(tag) && !(ae && ae.isContentEditable)) {
+      const search = $('#tools-search');
+      if (search) { e.preventDefault(); search.focus(); search.select(); }
+    }
+  }
 });
 refreshStatus().then(render);
 
