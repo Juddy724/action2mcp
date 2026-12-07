@@ -89,8 +89,9 @@ type Session struct {
 
 	syncPending atomic.Bool
 
-	ignore map[string]bool // targetIds opened by Action2MCP itself (not recorded)
-	users  int             // active background users (guarded by Manager.mu)
+	ignore      map[string]bool // targetIds opened by Action2MCP itself (not recorded)
+	tempTargets map[string]bool // internal short-lived targets (e.g. storage clear)
+	users       int             // active background users (guarded by Manager.mu)
 }
 
 func (a *Manager) profileDir() string { return a.options.ProfileDir }
@@ -289,15 +290,22 @@ func (bs *Session) handle(ev cdp.Event) {
 		json.Unmarshal(ev.Params, &p)
 		if p.TargetInfo.Type == "page" {
 			bs.mu.Lock()
-			bs.pages[p.SessionID] = p.TargetInfo.TargetID
+			isTemp := bs.tempTargets[p.TargetInfo.TargetID]
+			if !isTemp {
+				bs.pages[p.SessionID] = p.TargetInfo.TargetID
+			}
 			bs.mu.Unlock()
-			go func() {
-				bs.setupPage(p.SessionID)
-				select {
-				case bs.firstPg <- p.SessionID:
-				default:
-				}
-			}()
+			if isTemp {
+				go bs.call(p.SessionID, "Runtime.runIfWaitingForDebugger", nil, nil)
+			} else {
+				go func() {
+					bs.setupPage(p.SessionID)
+					select {
+					case bs.firstPg <- p.SessionID:
+					default:
+					}
+				}()
+			}
 		} else {
 			go bs.call(p.SessionID, "Runtime.runIfWaitingForDebugger", nil, nil)
 		}
@@ -307,11 +315,12 @@ func (bs *Session) handle(ev cdp.Event) {
 		}
 		json.Unmarshal(ev.Params, &p)
 		bs.mu.Lock()
+		_, tracked := bs.pages[p.SessionID]
 		delete(bs.pages, p.SessionID)
 		delete(bs.scripts, p.SessionID)
 		n := len(bs.pages)
 		bs.mu.Unlock()
-		if n == 0 && !bs.headless {
+		if tracked && n == 0 && !bs.headless {
 			// last window closed -> treat as browser closed
 			go func() {
 				time.Sleep(800 * time.Millisecond)

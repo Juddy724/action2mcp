@@ -370,6 +370,47 @@ setTimeout(function(){if(b){b.click()}else if(form.requestSubmit){form.requestSu
 		j(user) + "," + j(pass) + "," + j(userSel) + "," + j(passSel) + "," + j(submitSel) + ")"
 }
 
+type siteStateSnapshot struct {
+	cookies []Cookie
+	headers []siteHeaderSnapshot
+}
+
+// ClearSiteState is the single shared path to wipe a site's stale login state
+// (browser localStorage/IndexedDB/CacheStorage, matching cookies, and harvested
+// custom credential headers) before a fresh login attempt.
+func (a *Service) ClearSiteState(origin string, includeParentCookies bool) {
+	_ = a.clearSiteStateWithSnapshot(origin, includeParentCookies)
+}
+
+func (a *Service) clearSiteStateWithSnapshot(origin string, includeParentCookies bool) siteStateSnapshot {
+	var snap siteStateSnapshot
+	if a == nil {
+		return snap
+	}
+	if a.repo != nil {
+		snap.cookies = a.repo.AllCookies()
+	}
+	snap.headers = a.snapshotSiteHeaders(origin)
+	if a.browsers != nil {
+		a.browsers.ClearOriginState(origin, includeParentCookies)
+	}
+	_ = a.ClearSiteHeaders(origin)
+	return snap
+}
+
+func (a *Service) restoreSiteState(origin string, snap siteStateSnapshot) {
+	if a == nil {
+		return
+	}
+	if a.repo != nil && snap.cookies != nil {
+		a.repo.ReplaceCookies(snap.cookies)
+	}
+	if a.browsers != nil && snap.cookies != nil {
+		a.browsers.ApplyCookies(snap.cookies)
+	}
+	a.restoreSiteHeaders(origin, snap.headers)
+}
+
 func (a *Service) browserLogin(site *sitecfg.Site, fill, cold, restoreOnFail bool) (retErr error) {
 	bs, err := a.browsers.AcquireBrowser()
 	if err != nil {
@@ -377,16 +418,18 @@ func (a *Service) browserLogin(site *sitecfg.Site, fill, cold, restoreOnFail boo
 	}
 	defer a.browsers.ReleaseBrowser(bs)
 
-	if cold {
-		prevCookies := a.repo.AllCookies()
-		a.browsers.ClearOriginState(site.Origin, fill)
-		defer func() {
-			if retErr != nil && restoreOnFail {
-				a.repo.ReplaceCookies(prevCookies)
-				a.browsers.ApplyCookies(prevCookies)
-			}
-		}()
-	}
+	// Always clear the target origin's stale localStorage, host cookies, and
+	// harvested headers before browser re-login so SPAs (e.g. DataArk) do not
+	// bounce off /login using an expired/wrong token in localStorage and cause
+	// a false-positive "already logged in" success. Only cold form tests drop
+	// parent-domain cookies so runtime SSO re-login can still reuse corporate
+	// parent SSO cookies without logging out sibling apps.
+	snap := a.clearSiteStateWithSnapshot(site.Origin, fill && cold)
+	defer func() {
+		if retErr != nil && restoreOnFail {
+			a.restoreSiteState(site.Origin, snap)
+		}
+	}()
 	tab, err := bs.OpenTab(site.Entry(), true)
 	if err != nil {
 		return fmt.Errorf("打开登录入口失败：%v", err)
@@ -1289,12 +1332,20 @@ func (a *Service) CheckSite(site *sitecfg.Site) (bool, string) {
 		u = site.Origin + "/"
 	}
 	cs, _ := a.browsers.CookiesFor(u)
-	if site.CheckURL == "" && len(cs) == 0 {
+	reqHeaders := a.requiredSiteHeaders(site)
+	hasHeader := false
+	for _, name := range reqHeaders {
+		if _, err := a.GetSiteHeader(u, name); err == nil {
+			hasHeader = true
+			break
+		}
+	}
+	if site.CheckURL == "" && len(cs) == 0 && !hasHeader {
 		why := "本地尚无该站点登录 Cookie"
 		a.repo.SetSiteStatus(site.ID, "invalid", why, false)
 		return false, why
 	}
-	t := &Tool{Method: "GET", Headers: map[string]string{"Accept": "text/html,application/json,*/*"}}
+	t := &Tool{Method: "GET", Headers: map[string]string{"Accept": "text/html,application/json,*/*"}, CredHeaders: reqHeaders}
 	res, err := a.options.Probe(t, "GET", u, t.Headers, "", cs, "")
 	if err != nil || res.Error != "" {
 		msg := "请求失败"
@@ -1535,10 +1586,7 @@ func (a *Service) SmartOpenLogin(site *sitecfg.Site, force bool) (*OpenLoginResu
 		a.ResetSiteFailures()
 	}
 
-	if a.browsers != nil {
-		a.browsers.ClearOriginState(site.Origin, true)
-	}
-	_ = a.ClearSiteHeaders(site.Origin)
+	a.ClearSiteState(site.Origin, true)
 
 	if err := a.popLogin(site, st, &needUser{url: site.Entry(), reason: "manual"}, false); err != nil {
 		return nil, err

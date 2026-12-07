@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/url"
 	"strings"
+	"time"
 )
 
 func normalizeOrigin(raw string) string {
@@ -150,7 +151,78 @@ func shouldDropOriginCookie(c Cookie, origin string, includeParentCookies bool) 
 	return false
 }
 
-// ClearOriginState clears localStorage, sessionStorage, and matching cookies for origin on the live browser.
+const clearOriginStorageTypes = "local_storage,indexeddb,cache_storage"
+
+func (bs *Session) anyPageSession() string {
+	bs.mu.Lock()
+	defer bs.mu.Unlock()
+	for sid := range bs.pages {
+		return sid
+	}
+	return ""
+}
+
+// clearOriginStorage invokes CDP Storage.clearDataForOrigin on a page target session.
+// Chrome rejects Storage.clearDataForOrigin on the browser root session ("") with
+// -32603 Internal error, so we reuse an attached page session or briefly attach a
+// temporary about:blank target.
+func (bs *Session) clearOriginStorage(origin string) {
+	sid := bs.anyPageSession()
+	if sid == "" && !bs.headless && bs.cmd != nil {
+		deadline := time.Now().Add(1500 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			if sid = bs.anyPageSession(); sid != "" {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	params := map[string]any{
+		"origin":       origin,
+		"storageTypes": clearOriginStorageTypes,
+	}
+	if sid != "" {
+		if err := bs.call(sid, "Storage.clearDataForOrigin", params, nil); err != nil {
+			debugf("clearDataForOrigin(%s): %v", origin, err)
+		}
+		return
+	}
+	var r struct {
+		TargetID string `json:"targetId"`
+	}
+	if err := bs.call("", "Target.createTarget", map[string]any{"url": "about:blank", "background": true}, &r); err != nil || r.TargetID == "" {
+		debugf("clearDataForOrigin(%s) createTarget: %v", origin, err)
+		return
+	}
+	bs.mu.Lock()
+	if bs.ignore == nil {
+		bs.ignore = map[string]bool{}
+	}
+	if bs.tempTargets == nil {
+		bs.tempTargets = map[string]bool{}
+	}
+	bs.ignore[r.TargetID] = true
+	bs.tempTargets[r.TargetID] = true
+	bs.mu.Unlock()
+	defer func() {
+		bs.call("", "Target.closeTarget", map[string]any{"targetId": r.TargetID}, nil)
+		bs.mu.Lock()
+		delete(bs.tempTargets, r.TargetID)
+		bs.mu.Unlock()
+	}()
+	var at struct {
+		SessionID string `json:"sessionId"`
+	}
+	if err := bs.call("", "Target.attachToTarget", map[string]any{"targetId": r.TargetID, "flatten": true}, &at); err != nil || at.SessionID == "" {
+		debugf("clearDataForOrigin(%s) attachToTarget: %v", origin, err)
+		return
+	}
+	if err := bs.call(at.SessionID, "Storage.clearDataForOrigin", params, nil); err != nil {
+		debugf("clearDataForOrigin(%s): %v", origin, err)
+	}
+}
+
+// ClearOriginState clears localStorage/IndexedDB/CacheStorage and matching cookies for origin on the live browser.
 func (bs *Session) ClearOriginState(origin string, includeParentCookies bool) {
 	if bs == nil {
 		return
@@ -159,10 +231,7 @@ func (bs *Session) ClearOriginState(origin string, includeParentCookies bool) {
 	if origin == "" {
 		return
 	}
-	bs.call("", "Storage.clearDataForOrigin", map[string]any{
-		"origin":       origin,
-		"storageTypes": "local_storage,session_storage",
-	}, nil)
+	bs.clearOriginStorage(origin)
 	cs, err := bs.Cookies()
 	if err != nil {
 		return

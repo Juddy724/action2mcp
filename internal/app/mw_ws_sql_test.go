@@ -775,3 +775,66 @@ func TestSQLConsoleDescribePermission(t *testing.T) {
 		t.Fatalf("SHOW VARIABLES should remain rejected, got: %q", rep.text)
 	}
 }
+
+func TestSQLConsoleShowTablesReloginAndFailureAudit(t *testing.T) {
+	fake := newCountingWS(1)
+	fake.failToken = "expired-token-aaaaaaaaaaaaaaaaaaaa"
+	s := fake.start(t)
+	a := approvalTestApp(t)
+	m := saveSQLConsole(t, a, fake, s.URL)
+	m.Config.Perms["describe"] = true
+	m.Config.Perms["list_tables"] = true
+	m.Config.Approval = "off"
+	if err := a.store.SaveMiddleware(m); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed an expired token and verify SHOW TABLES / DESCRIBE trigger reloginForWS once and succeed.
+	for _, stmt := range []string{"SHOW TABLES LIKE '%task%'", "SHOW INDEX FROM order_dispatch_task"} {
+		if err := a.loginRuntime().HarvestRequestHeader("", s.URL, "sso-epctoken", fake.failToken); err != nil {
+			t.Fatal(err)
+		}
+		relogins := 0
+		a.wsReloginHook = func() error {
+			relogins++
+			return a.loginRuntime().HarvestRequestHeader("", s.URL, "sso-epctoken", fake.token)
+		}
+		text, isErr := a.middlewares().Call(context.Background(), "tester", mwconfig.WSSQLQueryTool, map[string]any{
+			"middleware": m.Name, "database": "orders", "sql": stmt,
+		})
+		if isErr {
+			t.Fatalf("%q failed after relogin: %s", stmt, text)
+		}
+		if relogins != 1 {
+			t.Fatalf("%q expected 1 relogin, got %d", stmt, relogins)
+		}
+		if !strings.Contains(text, "已自动重新登录并重试") {
+			t.Fatalf("%q expected relogin notice in result: %s", stmt, text)
+		}
+	}
+
+	// When relogin fails (e.g. needs interactive QR scan), the relogin error must be preserved and audit must record failure (not 成功).
+	if err := a.loginRuntime().HarvestRequestHeader("", s.URL, "sso-epctoken", fake.failToken); err != nil {
+		t.Fatal(err)
+	}
+	a.wsReloginHook = func() error {
+		return &execution.LoginErr{Msg: "企业微信登录已过期，请在弹出的窗口扫码后重试"}
+	}
+	text, isErr := a.middlewares().Call(context.Background(), "tester", mwconfig.WSSQLQueryTool, map[string]any{
+		"middleware": m.Name, "database": "orders", "sql": "SHOW TABLES",
+	})
+	if !isErr {
+		t.Fatalf("expected error when relogin fails, got: %s", text)
+	}
+	if !strings.Contains(text, "扫码后重试") {
+		t.Fatalf("expected relogin error detail preserved in tool output, got: %s", text)
+	}
+	audits := a.store.ListAudit(m.Name, 5)
+	if len(audits) == 0 {
+		t.Fatal("expected audit entry for failed ws_sql_query")
+	}
+	latest := audits[0]
+	if strings.HasPrefix(latest.Result, "成功") || !strings.Contains(latest.Result, "执行失败") {
+		t.Fatalf("expected failed ws_sql_query audit result to record 执行失败, got %q", latest.Result)
+	}
+}

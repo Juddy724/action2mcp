@@ -219,6 +219,54 @@ func (a *Service) SiteHeaderSecrets(rawURL string) ([]string, error) {
 	return out, rows.Err()
 }
 
+type siteHeaderSnapshot struct {
+	name       string
+	valueEnc   string
+	generation int64
+	updatedAt  string
+}
+
+func (a *Service) snapshotSiteHeaders(rawURL string) []siteHeaderSnapshot {
+	origin := credential.Origin(rawURL)
+	if origin == "" || a == nil || a.db == nil {
+		return nil
+	}
+	rows, err := a.db.Query(`SELECT name, value_enc, generation, COALESCE(updated_at,'') FROM site_headers WHERE origin=?`, origin)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []siteHeaderSnapshot
+	for rows.Next() {
+		var s siteHeaderSnapshot
+		if err := rows.Scan(&s.name, &s.valueEnc, &s.generation, &s.updatedAt); err == nil {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func (a *Service) restoreSiteHeaders(rawURL string, snap []siteHeaderSnapshot) {
+	origin := credential.Origin(rawURL)
+	if origin == "" || a == nil || a.db == nil || len(snap) == 0 {
+		return
+	}
+	gen := a.harvestGeneration(origin)
+	for _, s := range snap {
+		g := s.generation
+		if g < gen {
+			g = gen
+		}
+		_, _ = a.db.Exec(`INSERT INTO site_headers(origin, name, value_enc, generation, updated_at)
+VALUES(?,?,?,?,?)
+ON CONFLICT(origin, name) DO UPDATE SET
+ value_enc=excluded.value_enc,
+ generation=excluded.generation,
+ updated_at=excluded.updated_at`,
+			origin, s.name, s.valueEnc, g, s.updatedAt)
+	}
+}
+
 func (a *Service) ClearSiteHeaders(rawURL string) error {
 	origin := credential.Origin(rawURL)
 	if origin == "" || a.db == nil {

@@ -93,11 +93,11 @@ def readme(goos):
                 "- 命令行用法：在程序文件夹的地址栏输入 `cmd` 并回车，然后执行 `a2m rec ...`；如需前台查看实时日志，可执行 `a2m serve`。")
         ex_toml = r"C:\\Tools\\Action2MCP\\a2m.exe"
     elif goos == "darwin":
-        rows = "| macOS | 双击 `Action2MCP.app`（无终端后台启动）。第一次若提示“无法验证开发者”：**右键 → 打开**，再点「打开」 |"
+        rows = "| macOS | 终端执行 `./a2m`（或 `./start.sh`）后台无感启动，也可双击 `start.command`（启动后自动关闭终端）。首次如被系统拦截，见下方 macOS 提示 |"
         cli, ex = "./a2m", "/Users/你的用户名/Action2MCP/a2m"
-        note = ("- 推荐直接双击 `Action2MCP.app` 启动：服务完全在后台运行，**不会弹出终端窗口**，避免误关终端导致服务停止（运行日志保存在 `data/server.log`）。\n"
+        note = ("- 推荐在终端执行 `./a2m`（或双击 `start.command`）：服务在后台独立运行，不占用终端窗口（运行日志保存在 `data/server.log`）。\n"
                 "- 停止服务：在控制台「接入 AI / 设置」点击「停止服务」，或在终端执行 `./a2m quit`；如需前台调试，可执行 `./a2m serve`。\n"
-                "- macOS 第一次运行需要 **右键 → 打开**。若仍被系统隔离拦截，在终端执行：\n"
+                "- macOS 首次运行如被 Gatekeeper 拦截，在「系统设置 → 隐私与安全性」点击「仍要打开」，或在终端执行一次：\n"
                 "  `xattr -dr com.apple.quarantine 解压目录`\n"
                 "- 请选择与芯片对应的版本：M1/M2/M3/M4 选 AppleSilicon，老款 Intel Mac 选 Intel。")
         ex_toml = ex
@@ -149,12 +149,6 @@ def main():
                 add(z, os.path.join(PKG, "start.sh"), f"{folder}/start.sh", exe=True)
                 if goos == "darwin":
                     add(z, os.path.join(PKG, "start.command"), f"{folder}/start.command", exe=True)
-                    plist = open(os.path.join(PKG, "macos", "Info.plist"), encoding="utf-8").read().replace("{{VERSION}}", VERSION)
-                    add_bytes(z, plist.encode("utf-8"), f"{folder}/Action2MCP.app/Contents/Info.plist")
-                    add(z, os.path.join(PKG, "macos", "launcher"), f"{folder}/Action2MCP.app/Contents/MacOS/launcher", exe=True)
-                    icns = os.path.join(PKG, "macos", "AppIcon.icns")
-                    if os.path.exists(icns):
-                        add(z, icns, f"{folder}/Action2MCP.app/Contents/Resources/AppIcon.icns")
         shutil.rmtree(os.path.join(DIST, f"build-{goos}-{arch}"))
         print(zpath, os.path.getsize(zpath) // 1024, "KB")
 

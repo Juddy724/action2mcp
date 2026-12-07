@@ -272,11 +272,10 @@ func (a *Service) execWSSQLTool(ctx context.Context, c *mwCall, ds mwconfig.MWDa
 	if pending != nil {
 		a.approvals().Service().RecordResult(pending.Record.ID, text)
 	}
-	out, failed := c.done(text, nil)
 	if isErr {
-		return out, true
+		return c.failed(text)
 	}
-	return out, failed
+	return c.done(text, nil)
 }
 
 func (a *Service) testWSSQLConsole(ctx context.Context, m *mwconfig.Middleware) (string, error) {

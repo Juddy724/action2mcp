@@ -353,7 +353,7 @@ func (a *Engine) sendWSInternal(p *PreparedCall, secrets *[]string, explainOnly 
 			exRes, authFail, err := a.roundTripWS(p, headers, explainMsg, cfg, timeout, &stats, true, keywords, secrets)
 			if err != nil && budget > 0 && authFail {
 				if err2 := a.reloginForWS(p, &stats); err2 != nil {
-					res := wsResult(p, OutcomeAuthFailed, 0, "", err.Error())
+					res := wsResult(p, OutcomeAuthFailed, 0, "", err.Error()+"; "+err2.Error())
 					res.Relogged = lastRelog
 					return res, nil
 				}
@@ -382,9 +382,9 @@ func (a *Engine) sendWSInternal(p *PreparedCall, secrets *[]string, explainOnly 
 		}
 
 		biz, authFail, err := a.roundTripWS(p, headers, messages[0], cfg, timeout, &stats, false, keywords, secrets)
-		if err != nil && budget > 0 && authFail && stats.writes == 0 {
+		if err != nil && budget > 0 && authFail && (stats.writes == 0 || cfg.SqlGuardEnabled()) {
 			if err2 := a.reloginForWS(p, &stats); err2 != nil {
-				res := wsResult(p, OutcomeAuthFailed, 0, "", err.Error())
+				res := wsResult(p, OutcomeAuthFailed, 0, "", err.Error()+"; "+err2.Error())
 				res.Relogged = lastRelog
 				return res, nil
 			}
@@ -547,7 +547,7 @@ func (a *Engine) reloginForWS(p *PreparedCall, stats *wsSessionStats) error {
 	}
 	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
-		need := false
+		missing := false
 		for _, sub := range p.subs {
 			if credential.IsCookieJarRef(sub.ref) {
 				continue
@@ -556,13 +556,12 @@ func (a *Engine) reloginForWS(p *PreparedCall, stats *wsSessionStats) error {
 			if !ok {
 				continue
 			}
-			need = true
-			if _, err := a.header(p.request.URL, name); err == nil {
-				need = false
+			if _, err := a.header(p.request.URL, name); err != nil {
+				missing = true
 				break
 			}
 		}
-		if !need {
+		if !missing {
 			return nil
 		}
 		time.Sleep(150 * time.Millisecond)

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Action2MCP 后台启动脚本（macOS；推荐直接双击 Action2MCP.app 完全无终端启动）
+# Action2MCP 后台启动脚本（macOS；终端内也可直接执行 ./a2m 无感后台启动）
 cd "$(dirname "$0")" || exit 1
 # 解除 macOS 对下载文件的隔离标记，否则未签名程序会被拦截
 xattr -dr com.apple.quarantine . 2>/dev/null

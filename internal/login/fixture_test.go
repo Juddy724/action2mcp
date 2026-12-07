@@ -78,8 +78,16 @@ CREATE TABLE IF NOT EXISTS vault(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT
 	repo := &loginTestRepository{Repository: sitecfg.NewRepository(db), db: db}
 	quit := make(chan struct{})
 	httpClient := &http.Client{}
-	probe := execution.New(execution.Options{Vault: v, ConsolePort: 19000, HTTPClient: httpClient}).Call
-	a := New(Options{
+	var a *Service
+	probe := execution.New(execution.Options{
+		Vault:       v,
+		ConsolePort: 19000,
+		HTTPClient:  httpClient,
+		Header: func(rawURL, name string) (string, error) {
+			return a.GetSiteHeader(rawURL, name)
+		},
+	}).Call
+	a = New(Options{
 		Repository:         repo,
 		HeaderDB:           db,
 		Vault:              v,

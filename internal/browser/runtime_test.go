@@ -245,3 +245,86 @@ func TestSessionRoutesCaptureIgnoresOwnedTabsAndStopsFromOverlay(t *testing.T) {
 	}
 	var _ recording.Repository = st
 }
+
+func TestClearOriginStateUsesPageSessionAndClearsMatchingCookies(t *testing.T) {
+	cookies := []Cookie{
+		{Name: "host_sid", Value: "1", Domain: "app.corp.test", Path: "/"},
+		{Name: "parent_sso", Value: "2", Domain: ".corp.test", Path: "/"},
+		{Name: "other_sid", Value: "3", Domain: "other.example", Path: "/"},
+	}
+	// Case 1: no attached page session -> creates temp target, runs Storage.clearDataForOrigin on its page session, closes temp target.
+	bs, calls := protocolSession(t, cookies)
+	bs.ClearOriginState("https://app.corp.test", false)
+	got := calls()
+	var clearCall *wireCall
+	var closedTemp bool
+	var keptNames []string
+	for i := range got {
+		switch got[i].Method {
+		case "Storage.clearDataForOrigin":
+			clearCall = &got[i]
+		case "Target.closeTarget":
+			closedTemp = true
+		case "Storage.setCookies":
+			var p struct {
+				Cookies []struct {
+					Name string `json:"name"`
+				} `json:"cookies"`
+			}
+			_ = json.Unmarshal(got[i].Params, &p)
+			for _, ck := range p.Cookies {
+				keptNames = append(keptNames, ck.Name)
+			}
+		}
+	}
+	if clearCall == nil {
+		t.Fatalf("Storage.clearDataForOrigin not called: %+v", got)
+	}
+	if clearCall.Session == "" {
+		t.Fatalf("Storage.clearDataForOrigin must use a page session, not root session: %+v", *clearCall)
+	}
+	if !strings.Contains(string(clearCall.Params), clearOriginStorageTypes) || strings.Contains(string(clearCall.Params), "session_storage") {
+		t.Fatalf("unexpected storageTypes params: %s", string(clearCall.Params))
+	}
+	if !closedTemp {
+		t.Fatalf("temp target was not closed: %+v", got)
+	}
+	// includeParentCookies=false must drop host_sid while preserving parent_sso and other_sid.
+	if strings.Join(keptNames, ",") != "parent_sso,other_sid" {
+		t.Fatalf("kept cookies = %v, want [parent_sso other_sid]", keptNames)
+	}
+
+	// Case 2: existing attached page session -> reuses it without creating a temp target.
+	bs2, calls2 := protocolSession(t, cookies)
+	bs2.pages = map[string]string{"existing-page": "page-1"}
+	bs2.ClearOriginState("https://app.corp.test", true)
+	got2 := calls2()
+	var clearCall2 *wireCall
+	var keptNames2 []string
+	for i := range got2 {
+		if got2[i].Method == "Target.createTarget" {
+			t.Fatalf("should reuse existing page session instead of creating temp target: %+v", got2)
+		}
+		if got2[i].Method == "Storage.clearDataForOrigin" {
+			clearCall2 = &got2[i]
+		}
+		if got2[i].Method == "Storage.setCookies" {
+			var p struct {
+				Cookies []struct {
+					Name string `json:"name"`
+				} `json:"cookies"`
+			}
+			_ = json.Unmarshal(got2[i].Params, &p)
+			for _, ck := range p.Cookies {
+				keptNames2 = append(keptNames2, ck.Name)
+			}
+		}
+	}
+	if clearCall2 == nil || clearCall2.Session != "existing-page" {
+		t.Fatalf("expected existing-page session for Storage.clearDataForOrigin, got %+v", clearCall2)
+	}
+	// includeParentCookies=true must drop both host_sid and parent_sso, keeping only other_sid.
+	if strings.Join(keptNames2, ",") != "other_sid" {
+		t.Fatalf("kept cookies (includeParent=true) = %v, want [other_sid]", keptNames2)
+	}
+}

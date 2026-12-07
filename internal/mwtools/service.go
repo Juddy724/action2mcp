@@ -378,6 +378,19 @@ func (c *mwCall) blocked(msg string) string {
 	return msg
 }
 
+func (c *mwCall) failed(msg string) (string, bool) {
+	ms := time.Since(c.start).Milliseconds()
+	auditMsg := msg
+	if !strings.HasPrefix(auditMsg, "执行失败") {
+		auditMsg = "执行失败：" + auditMsg
+	}
+	if c.auditNote != "" {
+		auditMsg = auditMsg + "（" + c.auditNote + "）"
+	}
+	c.a.Audit(store.AuditEntry{Client: c.client, MW: c.m.Name, Tool: c.tool, Action: c.action, Perm: c.perm, Allowed: true, Result: auditMsg, MS: ms})
+	return msg, true
+}
+
 func isDBQueryTool(name string) bool {
 	switch name {
 	case mwconfig.WSSQLQueryTool, "db_query", "db_list_tables", "db_describe_table":

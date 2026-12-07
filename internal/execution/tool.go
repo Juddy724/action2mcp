@@ -1020,9 +1020,9 @@ func (a *Engine) callHTTP(t *Tool, method, u string, headers map[string]string, 
 			}
 		}
 	}
-	// Recorded tools keep credential header names separately from replayable headers.
+	// Recorded tools (and CheckSite probes) keep credential header names separately from replayable headers.
 	var siteHeaders []string
-	if secrets != nil && a.header != nil {
+	if a.header != nil {
 		for _, name := range t.CredHeaders {
 			name = credential.HeaderKey(name)
 			if name == "cookie" || name == "authorization" || name == "proxy-authorization" || !credential.IsCredHeader(name) {
