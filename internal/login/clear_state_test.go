@@ -95,3 +95,51 @@ func TestCheckSiteSendsRequiredHarvestedHeaders(t *testing.T) {
 		t.Fatalf("expected CheckSite to pass once sso-epctoken is harvested, got why=%q", why)
 	}
 }
+
+func TestCheckSiteRequiresAllToolHeadersEvenWhenCookiePassesProbe(t *testing.T) {
+	srv := loginTestServer(t)
+	defer srv.Close()
+	a := testLoginService(t)
+	site := a.repo.EnsureSite(srv.URL)
+	site.CheckURL = srv.URL + "/me"
+	a.repo.ReplaceCookies([]Cookie{{Name: "sid", Value: "ok-session", Domain: "127.0.0.1", Path: "/"}})
+	a.options.MiddlewareBindings = func() []MiddlewareBinding {
+		return []MiddlewareBinding{{URL: srv.URL + "/execute", Names: []string{"x-api-key", "sso-epctoken"}}}
+	}
+	if err := a.HarvestRequestHeader("", srv.URL, "x-api-key", "available-key"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, why := a.CheckSite(site); ok || !strings.Contains(why, "sso-epctoken") {
+		t.Fatalf("cookie-only probe masked missing tool header: ok=%v why=%q", ok, why)
+	}
+	got, _ := a.repo.GetSite(site.ID)
+	if got.Status == "valid" || !strings.Contains(got.LastError, "sso-epctoken") {
+		t.Fatalf("stored status=%s error=%q", got.Status, got.LastError)
+	}
+	if err := a.HarvestRequestHeader("", srv.URL, "sso-epctoken", "available-token"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, why := a.CheckSite(site); !ok {
+		t.Fatalf("complete session failed its check: %s", why)
+	}
+}
+
+func TestCheckSiteRejectsOtherSitesCookiesAndHTTPFailures(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/unavailable" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+		_, _ = w.Write([]byte("portal"))
+	}))
+	defer srv.Close()
+	a := testLoginService(t)
+	site := a.repo.EnsureSite(srv.URL)
+	a.repo.ReplaceCookies([]Cookie{{Name: "sid", Value: "other", Domain: "other.test", Path: "/"}})
+	if ok, why := a.CheckSite(site); ok || !strings.Contains(why, "Cookie") {
+		t.Fatalf("unrelated cookie validated a public homepage: ok=%v why=%q", ok, why)
+	}
+	site.CheckURL = srv.URL + "/unavailable"
+	if ok, why := a.CheckSite(site); ok || !strings.Contains(why, "503") {
+		t.Fatalf("unavailable check URL: ok=%v why=%q", ok, why)
+	}
+}

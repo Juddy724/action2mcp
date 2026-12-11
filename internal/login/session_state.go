@@ -12,6 +12,7 @@ type siteState struct {
 	failUntil  time.Time
 	failMsg    string
 	pending    bool // an interactive login window is open
+	verified   bool // the open window has a usable session
 	pendingMsg string
 	pendingAt  time.Time
 	ssoHost    string // host of the SSO page shown in the pending window

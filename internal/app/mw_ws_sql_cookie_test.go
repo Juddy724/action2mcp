@@ -1,6 +1,7 @@
 package app
 
 import (
+	"action2mcp/internal/browser"
 	"action2mcp/internal/execution"
 
 	"action2mcp/internal/mwconfig"
@@ -8,6 +9,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"path/filepath"
 	"strings"
@@ -153,6 +157,123 @@ func TestSQLConsoleCookieJarMissingToken(t *testing.T) {
 	defer fake.mu.Unlock()
 	if fake.conns != 0 {
 		t.Fatalf("missing token still dialed: conns=%d", fake.conns)
+	}
+}
+
+func TestSQLConsoleRecoversMissingHeaderBeforeExecution(t *testing.T) {
+	fake := newCountingWS(1)
+	s := fake.start(t)
+	a := approvalTestApp(t)
+	m := saveSQLConsoleCookie(t, a, fake, s.URL, "scoped-cookie", false)
+	m.Config.Approval = "off"
+	if err := a.store.SaveMiddleware(m); err != nil {
+		t.Fatal(err)
+	}
+	relogins := 0
+	a.wsReloginHook = func() error {
+		relogins++
+		return a.loginRuntime().HarvestRequestHeader("", s.URL, "sso-epctoken", fake.token)
+	}
+	text, isErr := a.middlewares().Call(context.Background(), "tester", mwconfig.WSSQLQueryTool,
+		map[string]any{"middleware": m.Name, "database": "orders", "sql": "SELECT id FROM t WHERE id=1 LIMIT 1"})
+	if isErr || relogins != 1 || !strings.Contains(text, "已自动重新登录") {
+		t.Fatalf("isErr=%v relogins=%d text=%q", isErr, relogins, text)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if fake.business != 1 {
+		t.Fatalf("business executions=%d", fake.business)
+	}
+}
+
+func TestSQLConsoleMetadataRecoveryWaitsForApprovalBeforeDial(t *testing.T) {
+	fake := newCountingWS(1)
+	srv := fake.start(t)
+	a := approvalTestApp(t)
+	m := saveSQLConsoleCookie(t, a, fake, srv.URL, "workspace-session", false)
+	m.Config.Perms["list_tables"] = true
+	if err := a.store.SaveMiddleware(m); err != nil {
+		t.Fatal(err)
+	}
+	a.wsReloginHook = func() error {
+		return a.loginRuntime().HarvestRequestHeader("", srv.URL, "sso-epctoken", fake.token)
+	}
+	done := make(chan approvalReply, 1)
+	go func() {
+		v, err := invokeTool(a, context.Background(), mwconfig.WSSQLQueryTool,
+			map[string]any{"middleware": m.Name, "database": "orders", "sql": "SHOW TABLES LIKE 'demo'"})
+		done <- unpackApprovalReply(v, err)
+	}()
+	rec := pendingApprovals(t, a, 1)[0]
+	fake.mu.Lock()
+	before := fake.conns
+	fake.mu.Unlock()
+	if before != 0 {
+		t.Fatalf("metadata preflight opened %d connections before approval", before)
+	}
+	approveRecord(t, a, rec)
+	rep := getApprovalReply(t, done)
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if rep.isError || fake.explain != 0 || fake.business != 1 {
+		t.Fatalf("metadata call after approval: isErr=%v explain=%d business=%d", rep.isError, fake.explain, fake.business)
+	}
+}
+
+func TestSQLConsoleHarvestsMissingHeaderWithExistingBrowserSession(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires a Chromium browser")
+	}
+	bin, err := browser.FindBrowser("")
+	if err != nil {
+		t.Skip(err)
+	}
+	fake := newCountingWS(1)
+	mux := http.NewServeMux()
+	mux.Handle("/ws", fake)
+	mux.HandleFunc("/workspace", func(w http.ResponseWriter, r *http.Request) {
+		if c, err := r.Cookie("sid"); err != nil || c.Value != "workspace-session" {
+			http.Error(w, "请先登录", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprintf(w, `<body>Workspace<script>fetch('/me',{headers:{'sso-epctoken':%q}})</script></body>`, fake.token)
+	})
+	mux.HandleFunc("/me", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	a := approvalTestApp(t)
+	a.cfg.Browser = bin
+	a.cfg.BrowserArgs = []string{"--headless=new"}
+	m := saveSQLConsoleCookie(t, a, fake, srv.URL+"/ws", "workspace-session", false)
+	m.Config.Approval = "off"
+	if err := a.store.SaveMiddleware(m); err != nil {
+		t.Fatal(err)
+	}
+	site := a.store.EnsureSite(srv.URL)
+	site.CheckURL, site.EntryURL = srv.URL+"/me", srv.URL+"/workspace"
+	if err := a.store.SaveSite(site); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := a.loginRuntime().CheckSite(site); ok {
+		t.Fatal("cookie-only probe marked the SQL console ready")
+	}
+	text, isErr := a.middlewares().Call(context.Background(), "tester", mwconfig.WSSQLQueryTool,
+		map[string]any{"middleware": m.Name, "database": "orders", "sql": "SELECT id FROM t WHERE id=1 LIMIT 1"})
+	if isErr || !strings.Contains(text, "已自动重新登录") {
+		t.Fatalf("browser session recovery: %s", text)
+	}
+	if ok, why := a.loginRuntime().CheckSite(site); !ok {
+		t.Fatalf("site stayed invalid after capture: %s", why)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if fake.explain != 1 || fake.business != 1 || !strings.Contains(fake.handshakeCookie, "sid=workspace-session") ||
+		!strings.Contains(fake.all[len(fake.all)-1], fake.token) {
+		t.Fatal("expected one checked query with the browser's cookie and captured header")
 	}
 }
 

@@ -190,6 +190,9 @@ func TestLoginAlreadyLoggedInFastPath(t *testing.T) {
 	if tab.isClosed() {
 		t.Fatal("window must stay open until the user closes it manually")
 	}
+	if session, err := a.Begin(srv.URL); err != nil || session == nil {
+		t.Fatalf("verified login window blocked a tool: %v", err)
+	}
 	bs.Close()
 	waitSitePending(t, a, site, false, 2*time.Second)
 	got, _ = a.repo.GetSite(site.ID)
@@ -270,6 +273,99 @@ func TestLoginWaitWindowClosed(t *testing.T) {
 	got, _ := a.repo.GetSite(site.ID)
 	if !strings.Contains(got.LastError, "关闭") {
 		t.Fatalf("last_error=%q", got.LastError)
+	}
+}
+
+func TestIncompleteInteractiveLoginPreservesSessionAndReportsMissingHeader(t *testing.T) {
+	for _, closeWindow := range []bool{false, true} {
+		t.Run(fmt.Sprintf("close=%t", closeWindow), func(t *testing.T) {
+			srv := loginTestServer(t)
+			defer srv.Close()
+			cs := []Cookie{{Name: "sid", Value: "ok-session", Domain: "127.0.0.1", Path: "/"}}
+			bs := newFakeBrowser(cs)
+			tab := &fakeLoginTab{infoFn: func() (sitecfg.PageInfo, error) {
+				return sitecfg.PageInfo{Href: srv.URL + "/workspace", Ready: "complete", Text: "业务首页"}, nil
+			}}
+			a, site := loginTestApp(t, srv, bs, tab)
+			a.repo.ReplaceCookies(cs)
+			a.repo.SetSiteStatus(site.ID, "valid", "", true)
+			a.options.MiddlewareBindings = func() []MiddlewareBinding {
+				return []MiddlewareBinding{{URL: srv.URL + "/execute", Names: []string{"sso-epctoken"}}}
+			}
+			res, err := a.SmartOpenLogin(site, false)
+			if err != nil || !res.Opened || !strings.Contains(res.Message, "sso-epctoken") || len(a.repo.AllCookies()) != 1 {
+				t.Fatalf("expected to resume the existing session: result=%+v err=%v", res, err)
+			}
+			if closeWindow {
+				bs.Close()
+			} else if err := a.CancelLogin(site); err != nil {
+				t.Fatal(err)
+			}
+			waitSitePending(t, a, site, false, 3*time.Second)
+			got, _ := a.repo.GetSite(site.ID)
+			if got.Status != "invalid" || !strings.Contains(got.LastError, "sso-epctoken") || got.LoginCount != 1 {
+				t.Fatalf("incomplete login was accepted: status=%s error=%q count=%d", got.Status, got.LastError, got.LoginCount)
+			}
+		})
+	}
+}
+
+func TestInteractiveDashboardMustPassConfiguredCheck(t *testing.T) {
+	srv := loginTestServer(t)
+	defer srv.Close()
+	bs := newFakeBrowser([]Cookie{{Name: "sid", Value: "expired", Domain: "127.0.0.1", Path: "/"}})
+	tab := &fakeLoginTab{infoFn: func() (sitecfg.PageInfo, error) {
+		return sitecfg.PageInfo{Href: srv.URL + "/dashboard", Ready: "complete", Text: "业务首页"}, nil
+	}}
+	a, site := loginTestApp(t, srv, bs, tab)
+	a.pendingLoginMax = 1600 * time.Millisecond
+	if err := a.OpenLoginWindow(site); err != nil {
+		t.Fatal(err)
+	}
+	waitSitePending(t, a, site, false, 3*time.Second)
+	got, _ := a.repo.GetSite(site.ID)
+	if got.Status == "valid" || got.LoginCount != 0 {
+		t.Fatalf("dashboard ignored failed backend check: status=%s count=%d", got.Status, got.LoginCount)
+	}
+}
+
+func TestEmbeddedWeComQRBlocksCookieOnlyProbeUntilScan(t *testing.T) {
+	srv := loginTestServer(t)
+	defer srv.Close()
+	cs := []Cookie{{Name: "sid", Value: "ok-session", Domain: "127.0.0.1", Path: "/"}}
+	bs := newFakeBrowser(cs)
+	var mu sync.Mutex
+	page := sitecfg.PageInfo{Href: srv.URL + "/#/login", Ready: "complete",
+		Frames: []string{"https://login.work.weixin.qq.com/wwlogin/sso/login"}}
+	tab := &fakeLoginTab{infoFn: func() (sitecfg.PageInfo, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return page, nil
+	}}
+	a, site := loginTestApp(t, srv, bs, tab)
+	a.repo.ReplaceCookies(cs)
+	if ok, why := a.CheckSite(site); !ok {
+		t.Fatalf("cookie should already pass the probe: %s", why)
+	}
+	if err := a.OpenLoginWindow(site); err != nil {
+		t.Fatal(err)
+	}
+	got := waitSiteStatus(t, a, site, "invalid", 2*time.Second)
+	if !strings.Contains(got.LastError, "扫码") || got.LoginCount != 0 {
+		t.Fatalf("visible login iframe was ignored: %s", got.LastError)
+	}
+	if ok, _ := a.CheckSite(site); ok {
+		t.Fatal("probe overrode an open QR challenge")
+	}
+	mu.Lock()
+	page = sitecfg.PageInfo{Href: srv.URL + "/#/sql", Ready: "complete", Text: "SQL 控制台"}
+	mu.Unlock()
+	waitSiteStatus(t, a, site, "valid", 3*time.Second)
+	bs.Close()
+	waitSitePending(t, a, site, false, 2*time.Second)
+	got, _ = a.repo.GetSite(site.ID)
+	if got.LoginCount != 1 {
+		t.Fatalf("one completed scan counted as %d logins", got.LoginCount)
 	}
 }
 

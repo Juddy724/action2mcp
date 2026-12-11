@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 )
@@ -77,6 +78,7 @@ func HeaderRefs(m *mwconfig.Middleware) []string {
 			out = append(out, key)
 		}
 	})
+	sort.Strings(out)
 	return out
 }
 
@@ -202,14 +204,11 @@ func (a *Service) callWSSQL(ctx context.Context, c *mwCall, args map[string]any)
 			return msg, true
 		}
 	}
-	if err := a.ensureSQLConsoleCredentials(c.m, nil); err != nil {
-		return c.blocked(a.scrubSQLConsoleText(err.Error(), nil, cfgVals, true)), true
-	}
 	tool, err := c.m.SQLConsoleTool(ds)
 	if err != nil {
 		return c.blocked(a.scrubSQLConsoleText(err.Error(), nil, cfgVals, true)), true
 	}
-	return a.execWSSQLTool(ctx, c, ds, tool, sqlText, kind, args, cfgVals)
+	return a.execWSSQLTool(ctx, c, ds, tool, sqlText, args, cfgVals)
 }
 
 func appendInformationSchemaHint(sqlText, errText string) string {
@@ -220,7 +219,7 @@ func appendInformationSchemaHint(sqlText, errText string) string {
 	return errText
 }
 
-func (a *Service) execWSSQLTool(ctx context.Context, c *mwCall, ds mwconfig.MWDatasource, tool *execution.Tool, sqlText string, kind sqlguard.Kind, args map[string]any, cfgVals []string) (string, bool) {
+func (a *Service) execWSSQLTool(ctx context.Context, c *mwCall, ds mwconfig.MWDatasource, tool *execution.Tool, sqlText string, args map[string]any, cfgVals []string) (string, bool) {
 	callArgs := map[string]any{"sql": sqlText, "database": ds.Alias}
 	prepared, err := a.engine().Prepare(tool, callArgs)
 	if err != nil {
@@ -231,17 +230,15 @@ func (a *Service) execWSSQLTool(ctx context.Context, c *mwCall, ds mwconfig.MWDa
 	prefix := ""
 	preRelogged := false
 	if c.m.Config.SQLConsoleApproval() != "off" {
-		if kind == sqlguard.KindSelect {
-			exRes, exErr := a.engine().PreflightExplain(prepared)
-			if exText, failed := formatWSSQLResult(exRes, exErr); failed {
-				exText = a.engine().ScrubPrepared(exText, prepared, true)
-				exText = appendInformationSchemaHint(sqlText, exText)
-				return c.blocked(exText), true
-			}
-			if exRes != nil && exRes.Relogged {
-				preRelogged = true
-			}
+		// Resolve the same session as Send before creating a card. Only SELECT
+		// sends an EXPLAIN; metadata statements stay local until approved.
+		exRes, exErr := a.engine().PreflightExplain(prepared)
+		if exText, failed := formatWSSQLResult(exRes, exErr); failed {
+			exText = a.engine().ScrubPrepared(exText, prepared, true)
+			exText = appendInformationSchemaHint(sqlText, exText)
+			return c.blocked(exText), true
 		}
+		preRelogged = exRes.Relogged
 		_, explanation := execution.ExtractApprovalNote(tool, args)
 		if explanation != "" {
 			explanation = a.scrubSQLConsoleText(explanation, nil, cfgVals, true)

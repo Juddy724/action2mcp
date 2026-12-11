@@ -13,7 +13,7 @@ import (
 
 type Repository interface {
 	SaveTool(t *execution.Tool) error
-	EnsureSite(rawURL string) *site.Site
+	EnsureConfiguredSite(rawURL string) *site.Site
 	GetEnvServiceByName(name string) (*execution.EnvService, error)
 }
 
@@ -62,13 +62,14 @@ func (a *Service) Persist(t *execution.Tool) error {
 	if err := a.repo.SaveTool(t); err != nil {
 		return err
 	}
-	a.repo.EnsureSite(t.URL)
 	if envSvc := strings.TrimSpace(t.Config.EnvService); envSvc != "" {
 		if sv, err := a.repo.GetEnvServiceByName(envSvc); err == nil && sv != nil {
 			for _, e := range sv.Envs {
-				a.repo.EnsureSite(e.BaseURL)
+				a.repo.EnsureConfiguredSite(e.BaseURL)
 			}
 		}
+	} else if !execution.IsFlowMethod(t.Method) {
+		a.repo.EnsureConfiguredSite(t.URL)
 	}
 	a.toolsChanged()
 	return nil

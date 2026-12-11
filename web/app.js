@@ -2374,6 +2374,20 @@ refreshStatus().then(render);
 const METHOD_NAMES = { wecom_sso: '企业微信 / 单点登录', form: '账号密码', manual: '手动登录' };
 const STATUS_NAMES = { valid: ['有效', 'st-ok'], invalid: ['已失效', 'st-bad'], unknown: ['未知', 'muted'] };
 let SITES = [];
+function siteResourceList(site) {
+  const rows = site.tools.map(name => {
+    const bound = site.tool_envs?.[name];
+    const envs = bound?.envs?.length ? `（${esc(bound.service)} / ${bound.envs.map(esc).join('、')}）` : '';
+    return `工具 ${esc(name)}${envs}`;
+  });
+  for (const m of site.middleware || []) {
+    const tools = m.tools?.length ? '（' + m.tools.map(esc).join('、') + '）' : '';
+    const refs = m.header_refs?.length ? ' · 引用请求头 ' + m.header_refs.map(esc).join('、') : '';
+    rows.push(`中间件 ${esc(m.name)}${tools}${refs}`);
+  }
+  if (!rows.length) rows.push('暂无关联工具或中间件');
+  return rows.map(row => `<div class="muted small">${row}</div>`).join('');
+}
 async function pageSites(app, epoch) {
   const page = await api('GET', listURL('/api/sites', 'sites'));
   if (epoch !== renderEpoch) return;
@@ -2390,7 +2404,7 @@ async function pageSites(app, epoch) {
     <div class="table-scroll"><table><thead><tr><th>网站</th><th>登录方式</th><th>状态</th><th>上次登录</th><th></th></tr></thead><tbody>
     ${SITES.map(s => { const st = STATUS_NAMES[s.status] || STATUS_NAMES.unknown; return `<tr>
       <td><b>${esc(s.name || hostOf(s.origin))}</b><div class="muted small mono">${esc(s.origin)}</div>
-        <div class="muted small">${s.tools.length ? '工具：' + s.tools.map(esc).join('、') : '暂无工具'}</div></td>
+        ${siteResourceList(s)}</td>
       <td>${esc(METHOD_NAMES[s.method] || s.method)}${s.method === 'form' ? `<div class="muted small">${(s.form.mode !== 'fill' && s.form.request) ? '重放录制的登录请求' : '浏览器自动填表'}${(s.form.password_ref || s.creds.length) ? '' : ' · <span class="st-bad">未配置账号密码</span>'}</div>` : ''}
         ${s.keepalive_min ? `<div class="muted small">保活：每 ${s.keepalive_min} 分钟</div>` : ''}</td>
       <td><b class="${st[1]}">${st[0]}</b>${s.pending ? `<div class="small" style="color:#b45309">${esc(s.pending_msg || '等待登录')}…</div>` : ''}
@@ -2431,7 +2445,7 @@ async function siteOpen(id, btn, force = false) {
       await render();
       openModal(`
         <h2>登录状态正常</h2>
-        <p>${esc(r.message || '当前登录及自动重登配置已验证通过，工具调用时不会报登录失效，无需重新登录。')}</p>
+        <p>${esc(r.message || '当前登录态和自动重登配置已通过检测。')}</p>
         <p class="muted small">如果你需要切换账号或修改保存的登录密码，可以强制重新打开浏览器录入。</p>
         <div class="row" style="margin-top:18px;justify-content:flex-end">
           <button type="button" onclick="closeModal(); siteOpen(${numId}, null, true)">仍要打开浏览器（切换账号）</button>

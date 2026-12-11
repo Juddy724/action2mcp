@@ -36,7 +36,7 @@ func (s *Service) Begin(raw string) (execution.Session, error) {
 	}
 	st := s.state(site.Origin)
 	gen := s.siteGen(st)
-	if err := s.pendingErr(site, st); err != nil {
+	if err := s.pendingErr(site, st, true); err != nil {
 		return nil, err
 	}
 	return executionSession{s, site, gen}, nil

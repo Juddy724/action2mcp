@@ -1,7 +1,6 @@
 package console
 
 import (
-	"action2mcp/internal/credential"
 	"action2mcp/internal/domain"
 	"action2mcp/internal/execution"
 	"action2mcp/internal/login"
@@ -24,14 +23,21 @@ func isLoopback(r *http.Request) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+type siteToolEnvs struct {
+	Service string   `json:"service"`
+	Envs    []string `json:"envs"`
+}
+
 type siteView struct {
 	*sitecfg.Site
-	Pending    bool     `json:"pending"`
-	PendingMsg string   `json:"pending_msg,omitempty"`
-	Cooldown   string   `json:"cooldown,omitempty"`
-	Relogins   int      `json:"relogins"`
-	Tools      []string `json:"tools"`
-	Creds      []string `json:"creds"`
+	Pending    bool                      `json:"pending"`
+	PendingMsg string                    `json:"pending_msg,omitempty"`
+	Cooldown   string                    `json:"cooldown,omitempty"`
+	Relogins   int                       `json:"relogins"`
+	Tools      []string                  `json:"tools"`
+	ToolEnvs   map[string]siteToolEnvs   `json:"tool_envs,omitempty"`
+	Middleware []login.MiddlewareBinding `json:"middleware,omitempty"`
+	Creds      []string                  `json:"creds"`
 }
 
 func (a *Server) siteViews() []siteView {
@@ -41,28 +47,26 @@ func (a *Server) siteViews() []siteView {
 	for _, sv := range svcs {
 		svcByName[sv.Name] = sv
 	}
+	middleware := a.login().MiddlewareBySite()
 	out := []siteView{}
 	for _, s := range a.store.ListSites() {
-		v := siteView{Site: s, Tools: []string{}, Creds: []string{}}
+		v := siteView{Site: s, Tools: []string{}, Creds: []string{}, ToolEnvs: map[string]siteToolEnvs{}, Middleware: middleware[s.Origin]}
 		state := a.login().Snapshot(s.Origin)
 		v.Pending, v.PendingMsg, v.Relogins, v.Cooldown = state.Pending, state.PendingMsg, state.Relogins, state.Cooldown
 
-		seenTools := map[string]bool{}
 		for _, t := range tools {
-			matched := credential.SameSite(credential.Origin(t.URL), s.Origin)
-			if !matched && strings.TrimSpace(t.Config.EnvService) != "" {
-				if sv := svcByName[strings.TrimSpace(t.Config.EnvService)]; sv != nil {
-					for _, e := range sv.Envs {
-						if credential.SameSite(credential.Origin(e.BaseURL), s.Origin) {
-							matched = true
-							break
-						}
-					}
-				}
+			svc := svcByName[strings.TrimSpace(t.Config.EnvService)]
+			targets := t.TargetsForSite(s.Origin, svc)
+			if len(targets) == 0 {
+				continue
 			}
-			if matched && !seenTools[t.Name] {
-				seenTools[t.Name] = true
-				v.Tools = append(v.Tools, t.Name)
+			v.Tools = append(v.Tools, t.Name)
+			if svc != nil {
+				b := siteToolEnvs{Service: svc.Name}
+				for _, target := range targets {
+					b.Envs = append(b.Envs, target.Env)
+				}
+				v.ToolEnvs[t.Name] = b
 			}
 		}
 		for name := range a.vault.ForSite(s.Origin) {
@@ -218,7 +222,10 @@ func (a *Server) registerV2(mux *http.ServeMux) {
 			writeJSON(w, 200, map[string]any{"ok": false, "error": a.vault.Scrub(err.Error())})
 			return
 		}
-		ok, msg := a.login().CheckSite(s)
+		ok, msg := true, ""
+		if s.CheckURL == "" {
+			ok, msg = a.login().CheckSite(s)
+		}
 		writeJSON(w, 200, map[string]any{"ok": true, "check": ok, "check_msg": msg})
 	})
 	mux.HandleFunc("POST /api/sites/{id}/check", func(w http.ResponseWriter, r *http.Request) {

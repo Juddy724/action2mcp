@@ -6,6 +6,7 @@ import (
 	"action2mcp/internal/catalog"
 	"action2mcp/internal/config"
 	"action2mcp/internal/console"
+	"action2mcp/internal/execution"
 	"action2mcp/internal/flow"
 	"action2mcp/internal/invoke"
 	"action2mcp/internal/login"
@@ -93,20 +94,22 @@ func NewApp(dataDir string) (*App, error) {
 	// every site used by a tool or WebSocket middleware gets a 登录配置
 	if tools, err := st.ListTools(); err == nil {
 		for _, t := range tools {
-			st.EnsureSite(t.URL)
+			if strings.TrimSpace(t.Config.EnvService) == "" && !execution.IsFlowMethod(t.Method) {
+				st.EnsureConfiguredSite(t.URL)
+			}
 		}
 	}
 	if ms, err := st.ListMiddleware(); err == nil {
 		for _, m := range ms {
 			if m.Type == "websocket" && strings.TrimSpace(m.Config.URL) != "" {
-				st.EnsureSite(m.Config.URL)
+				st.EnsureConfiguredSite(m.Config.URL)
 			}
 		}
 	}
 	if svcs, err := st.ListEnvServices(); err == nil {
 		for _, sv := range svcs {
 			for _, e := range sv.Envs {
-				st.EnsureSite(e.BaseURL)
+				st.EnsureConfiguredSite(e.BaseURL)
 			}
 		}
 	}

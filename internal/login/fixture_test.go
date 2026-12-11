@@ -19,6 +19,8 @@ type loginTestRepository struct {
 	db      *sql.DB
 	mu      sync.Mutex
 	cookies []Cookie
+	tools   []*execution.Tool
+	envs    []*execution.EnvService
 }
 
 func (r *loginTestRepository) AllCookies() []Cookie {
@@ -31,7 +33,8 @@ func (r *loginTestRepository) ReplaceCookies(c []Cookie) {
 	r.cookies = append([]Cookie(nil), c...)
 	r.mu.Unlock()
 }
-func (r *loginTestRepository) ListTools() ([]*execution.Tool, error) { return nil, nil }
+func (r *loginTestRepository) ListTools() ([]*execution.Tool, error)             { return r.tools, nil }
+func (r *loginTestRepository) ListEnvServices() ([]*execution.EnvService, error) { return r.envs, nil }
 
 type fixtureBrowsers struct{ repo *loginTestRepository }
 

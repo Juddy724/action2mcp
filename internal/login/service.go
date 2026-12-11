@@ -4,6 +4,7 @@ package login
 
 import (
 	"action2mcp/internal/browser"
+	"action2mcp/internal/credential"
 	"action2mcp/internal/execution"
 	sitecfg "action2mcp/internal/site"
 	"action2mcp/internal/vault"
@@ -34,10 +35,10 @@ type Repository interface {
 	ListSites() []*sitecfg.Site
 	SaveSite(*sitecfg.Site) error
 	SetSiteStatus(int64, string, string, bool)
-	SetSiteError(int64, string)
 	AllCookies() []Cookie
 	ReplaceCookies([]Cookie)
 	ListTools() ([]*execution.Tool, error)
+	ListEnvServices() ([]*execution.EnvService, error)
 }
 type OpenLoginResult struct {
 	Opened       bool   `json:"opened"`
@@ -46,8 +47,10 @@ type OpenLoginResult struct {
 	Message      string `json:"message,omitempty"`
 }
 type MiddlewareBinding struct {
-	URL   string
-	Names []string
+	Name  string   `json:"name"`
+	URL   string   `json:"-"`
+	Names []string `json:"header_refs,omitempty"`
+	Tools []string `json:"tools,omitempty"`
 }
 type Options struct {
 	Repository         Repository
@@ -80,6 +83,19 @@ type Service struct {
 
 func New(o Options) *Service {
 	return &Service{options: o, repo: o.Repository, db: o.HeaderDB, vault: o.Vault, browsers: o.Browsers, pendingLoginMax: o.Wait, openLogin: o.OpenLogin}
+}
+
+// MiddlewareBySite supplies the same WebSocket bindings to login checks and the console.
+func (s *Service) MiddlewareBySite() map[string][]MiddlewareBinding {
+	bySite := map[string][]MiddlewareBinding{}
+	if s.options.MiddlewareBindings != nil {
+		for _, b := range s.options.MiddlewareBindings() {
+			if origin := credential.Origin(b.URL); origin != "" {
+				bySite[origin] = append(bySite[origin], b)
+			}
+		}
+	}
+	return bySite
 }
 
 type Snapshot struct {

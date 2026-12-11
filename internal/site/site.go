@@ -153,10 +153,14 @@ func (st *Repository) GetSite(id int64) (*Site, error) {
 	return scanSite(st.db.QueryRow(`SELECT `+siteCols+` FROM sites WHERE id=?`, id))
 }
 
+func (st *Repository) siteByExactOrigin(origin string) *Site {
+	s, _ := scanSite(st.db.QueryRow(`SELECT `+siteCols+` FROM sites WHERE origin=?`, origin))
+	return s
+}
+
 func (st *Repository) SiteByOrigin(origin string) *Site {
 	origin = credential.NormalizeOrigin(origin)
-	s, err := scanSite(st.db.QueryRow(`SELECT `+siteCols+` FROM sites WHERE origin=?`, origin))
-	if err == nil {
+	if s := st.siteByExactOrigin(origin); s != nil {
 		return s
 	}
 	// same host, other scheme
@@ -358,9 +362,24 @@ func (st *Repository) EnsureSite(rawURL string) *Site {
 	if s := st.SiteByOrigin(o); s != nil {
 		return s
 	}
+	return st.EnsureConfiguredSite(o)
+}
+
+// EnsureConfiguredSite registers an explicit execution target under its credential
+// origin. HTTP and HTTPS on one host can be separate configured environments.
+func (st *Repository) EnsureConfiguredSite(rawURL string) *Site {
+	o := credential.Origin(rawURL)
+	if o == "" {
+		return nil
+	}
+	st.siteMu.Lock()
+	defer st.siteMu.Unlock()
+	if s := st.siteByExactOrigin(o); s != nil {
+		return s
+	}
 	s := &Site{Origin: o, Method: MethodSSO, Status: "unknown"}
-	if err := st.SaveSite(s); err != nil {
-		return st.SiteByOrigin(o)
+	if err := st.saveSite(s); err != nil {
+		return st.siteByExactOrigin(o)
 	}
 	return s
 }

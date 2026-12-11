@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 )
@@ -127,10 +128,13 @@ func (a *Service) ReloginCount(origin string) int {
 	return st.relogins
 }
 
-func (a *Service) pendingErr(site *sitecfg.Site, st *siteState) error {
+func (a *Service) pendingErr(site *sitecfg.Site, st *siteState, allowVerified bool) error {
 	a.smu.Lock()
 	defer a.smu.Unlock()
 	if st.pending && time.Since(st.pendingAt) < a.loginWait() {
+		if allowVerified && st.verified {
+			return nil
+		}
 		return loginErr("「%s」正在等待你在弹出的浏览器窗口中完成登录（%s），登录完成后再重试即可", site.DisplayName(), st.pendingMsg)
 	}
 	st.pending = false
@@ -139,6 +143,10 @@ func (a *Service) pendingErr(site *sitecfg.Site, st *siteState) error {
 
 func (a *Service) markValid(site *sitecfg.Site, loggedIn bool) {
 	if loggedIn || site.Status != "valid" {
+		if miss := a.missingSiteHeaders(site); len(miss) > 0 {
+			a.repo.SetSiteStatus(site.ID, "invalid", missingHeadersMessage(miss), false)
+			return
+		}
 		a.repo.SetSiteStatus(site.ID, "valid", "", loggedIn)
 		site.Status = "valid"
 	}
@@ -159,7 +167,7 @@ func (a *Service) Relogin(site *sitecfg.Site, seenGen int64, force, interactive 
 	if !force && a.siteGen(st) != seenGen {
 		return nil // another call already logged in
 	}
-	if err := a.pendingErr(site, st); err != nil {
+	if err := a.pendingErr(site, st, false); err != nil {
 		return err
 	}
 	a.smu.Lock()
@@ -176,6 +184,15 @@ func (a *Service) Relogin(site *sitecfg.Site, seenGen int64, force, interactive 
 	}
 	start := time.Now()
 	how, err := a.doRelogin(site, st, force, interactive)
+	if err == nil {
+		if site.CheckURL != "" {
+			if ok, why := a.checkSite(site); !ok {
+				err = errors.New(why)
+			}
+		} else if miss := a.missingSiteHeaders(site); len(miss) > 0 {
+			err = errors.New(missingHeadersMessage(miss))
+		}
+	}
 	if err == nil {
 		a.bumpGen(st)
 		a.repo.SetSiteStatus(site.ID, "valid", "", true)
@@ -280,6 +297,8 @@ func (a *Service) needUserMsg(site *sitecfg.Site, nu *needUser) string {
 		return fmt.Sprintf("「%s」登录需要验证码，无法自动完成。已弹出浏览器窗口，请在窗口中登录后重试", n)
 	case "manual":
 		return fmt.Sprintf("「%s」需要重新登录（登录方式为「手动登录」）。已弹出浏览器窗口，请在窗口中登录后重试", n)
+	case "headers":
+		return fmt.Sprintf("「%s」%s", n, nu.detail)
 	default:
 		if site.Method == sitecfg.MethodForm {
 			return fmt.Sprintf("「%s」需要重新登录：未能在登录页自动完成账号密码填写（可能登录页结构变化或需要切换登录方式），已弹出浏览器窗口，请在窗口中登录后重试", n)
@@ -418,18 +437,17 @@ func (a *Service) browserLogin(site *sitecfg.Site, fill, cold, restoreOnFail boo
 	}
 	defer a.browsers.ReleaseBrowser(bs)
 
-	// Always clear the target origin's stale localStorage, host cookies, and
-	// harvested headers before browser re-login so SPAs (e.g. DataArk) do not
-	// bounce off /login using an expired/wrong token in localStorage and cause
-	// a false-positive "already logged in" success. Only cold form tests drop
-	// parent-domain cookies so runtime SSO re-login can still reuse corporate
-	// parent SSO cookies without logging out sibling apps.
-	snap := a.clearSiteStateWithSnapshot(site.Origin, fill && cold)
-	defer func() {
-		if retErr != nil && restoreOnFail {
-			a.restoreSiteState(site.Origin, snap)
-		}
-	}()
+	// A missing tool header can coexist with a valid browser session. Let the
+	// business page issue its normal authenticated requests in that session.
+	// Cold tests and retries after a rejected token still start fresh.
+	if cold || len(a.missingSiteHeaders(site)) == 0 {
+		snap := a.clearSiteStateWithSnapshot(site.Origin, fill && cold)
+		defer func() {
+			if retErr != nil && restoreOnFail {
+				a.restoreSiteState(site.Origin, snap)
+			}
+		}()
+	}
 	tab, err := bs.OpenTab(site.Entry(), true)
 	if err != nil {
 		return fmt.Errorf("打开登录入口失败：%v", err)
@@ -439,12 +457,12 @@ func (a *Service) browserLogin(site *sitecfg.Site, fill, cold, restoreOnFail boo
 	var (
 		clickedSSO, clickedPassTab, filled, clickedQuick bool
 		ssoSince, loginSince, filledAt                   time.Time
-		openedAt                         = time.Now()
-		stableHref                       string
-		stableSince                      time.Time
-		lastErr                          string
-		headerReload                     bool
-		deadline                         = time.Now().Add(browserLoginMax)
+		openedAt                                         = time.Now()
+		stableHref                                       string
+		stableSince                                      time.Time
+		lastErr                                          string
+		headerReload                                     bool
+		deadline                                         = time.Now().Add(browserLoginMax)
 	)
 	for time.Now().Before(deadline) {
 		time.Sleep(300 * time.Millisecond)
@@ -463,6 +481,16 @@ func (a *Service) browserLogin(site *sitecfg.Site, fill, cold, restoreOnFail boo
 		if pi.Href == "about:blank" || h == "" {
 			continue
 		}
+		if !fill && pi.WeComLoginFrameHost() != "" {
+			if ssoSince.IsZero() {
+				ssoSince = time.Now()
+			}
+			if time.Since(ssoSince) > ssoStuckAfter {
+				// Open the business page, which owns the QR flow's callback.
+				return &needUser{url: pi.Href, reason: "sso"}
+			}
+			continue
+		}
 		// In cold form-fill mode, we cleared the site's cookies, so wait until the form has been filled
 		// (or for SPAs, give the SPA router 2s to render the login/SSO redirect before assuming logged-in).
 		canBeLoggedIn := true
@@ -479,7 +507,11 @@ func (a *Service) browserLogin(site *sitecfg.Site, fill, cold, restoreOnFail boo
 				continue
 			}
 			if time.Since(stableSince) >= 800*time.Millisecond {
-				if cs, err := bs.Cookies(); err == nil && len(cs) > 0 {
+				cs, err := bs.Cookies()
+				if err != nil {
+					return fmt.Errorf("读取登录窗口 Cookie 失败：%w", err)
+				}
+				if len(cs) > 0 {
 					a.repo.ReplaceCookies(cs)
 				}
 				if miss := a.missingSiteHeaders(site); len(miss) > 0 {
@@ -489,6 +521,12 @@ func (a *Service) browserLogin(site *sitecfg.Site, fill, cold, restoreOnFail boo
 					}
 					// Keep looping until the header is harvested or the deadline hits.
 					stableSince = time.Now()
+					continue
+				}
+				if site.CheckURL == "" && !a.hasPageSession(site, pi, cs) {
+					if time.Since(stableSince) >= ssoStuckAfter {
+						return &needUser{url: site.Entry(), reason: "page"}
+					}
 					continue
 				}
 				return nil
@@ -587,6 +625,11 @@ func (a *Service) browserLogin(site *sitecfg.Site, fill, cold, restoreOnFail boo
 	if lastErr != "" {
 		debugf("browser login last error: %s", lastErr)
 	}
+	if headerReload {
+		if miss := a.missingSiteHeaders(site); len(miss) > 0 {
+			return &needUser{url: site.Entry(), reason: "headers", detail: missingHeadersMessage(miss)}
+		}
+	}
 	return loginErr("「%s」自动登录超时（%d 秒）。请在控制台「登录中心」点击「打开浏览器登录」手动登录一次后重试", site.DisplayName(), int(browserLoginMax.Seconds()))
 }
 
@@ -680,9 +723,12 @@ func (a *Service) popLogin(site *sitecfg.Site, st *siteState, nu *needUser, bloc
 	if nu.reason != "sso" {
 		short = "等待登录"
 	}
+	if nu.reason == "headers" {
+		short = nu.detail
+	}
 	cancel := make(chan struct{})
 	a.smu.Lock()
-	st.pending, st.pendingAt, st.pendingMsg = true, time.Now(), short
+	st.pending, st.verified, st.pendingAt, st.pendingMsg = true, false, time.Now(), short
 	st.ssoHost = ""
 	if nu.reason == "sso" {
 		st.ssoHost = sitecfg.HostOf(nu.url)
@@ -695,6 +741,7 @@ func (a *Service) popLogin(site *sitecfg.Site, st *siteState, nu *needUser, bloc
 			a.smu.Lock()
 			if st.cancel == cancel {
 				st.pending = false
+				st.verified = false
 				st.cancel = nil
 				st.loginSurf = nil
 			}
@@ -712,89 +759,81 @@ func (a *Service) watchLoginWindow(site *sitecfg.Site, st *siteState, bs LoginBr
 		fails                 int
 		didHarvest            bool
 		lastCheck             time.Time
+		lastCheckHref         string
 		checkedOK             bool
 		detectedValid         bool
-		persistedOnce         bool
-		lastCookieCount       int
+		canCheckOnClose       bool
 		observedLoginPage     string
 		observedExternalHosts []string
 		seenExtHosts          = map[string]bool{}
 		poll                  = 400 * time.Millisecond
 		end                   = time.Now().Add(a.loginWait())
 	)
-	syncCookies := func() int {
+	syncCookies := func() []Cookie {
 		if bs == nil {
-			return 0
+			return nil
 		}
 		cs, err := bs.Cookies()
 		if err != nil || len(cs) == 0 {
-			return 0
+			return nil
 		}
 		a.repo.ReplaceCookies(cs)
-		lastCookieCount = len(cs)
-		return len(cs)
+		return cs
 	}
-	finalizeClosed := func() {
-		if bs != nil && bs.Alive() {
-			syncCookies()
+	waiting := func(msg string) {
+		a.smu.Lock()
+		changed := st.cancel == cancel && (st.verified || st.pendingMsg != msg)
+		if changed {
+			st.verified, st.pendingMsg = false, msg
 		}
-		if !detectedValid && site.CheckURL != "" {
-			if ok, _ := a.CheckSite(site); ok {
+		a.smu.Unlock()
+		if changed {
+			a.repo.SetSiteStatus(site.ID, "invalid", msg, false)
+		}
+	}
+	finish := func(reason string, closed bool) {
+		if miss := a.missingSiteHeaders(site); len(miss) > 0 {
+			reason += "，" + missingHeadersMessage(miss)
+			detectedValid = false
+		} else if site.CheckURL != "" && (detectedValid || (closed && canCheckOnClose)) {
+			ok, why := a.checkSite(site)
+			if !ok {
+				detectedValid = false
+				reason += "，" + why
+			} else if !detectedValid {
 				detectedValid = true
+				a.bumpGen(st)
+				a.repo.SetSiteStatus(site.ID, "valid", "", true)
 			}
 		}
 		if detectedValid {
 			a.persistInteractiveLogin(site, tab, observedLoginPage, observedExternalHosts)
-			a.bumpGen(st)
-			a.repo.SetSiteStatus(site.ID, "valid", "", true)
-			log.Printf("用户已关闭登录窗口，登录态已保存：%s", site.Origin)
+			log.Printf("%s：%s，登录态已保存", site.Origin, reason)
 			return
 		}
-		if lastCookieCount > 0 && (observedLoginPage != "" || len(observedExternalHosts) > 0) {
-			a.persistInteractiveLogin(site, tab, observedLoginPage, observedExternalHosts)
-		}
-		a.repo.SetSiteError(site.ID, "登录窗口已关闭")
-		log.Printf("登录窗口已关闭：%s", site.Origin)
+		a.repo.SetSiteStatus(site.ID, "invalid", reason, false)
+		log.Printf("%s：%s", site.Origin, reason)
 	}
 	for {
 		if !sleepCancel(poll, cancel) {
+			finish("已取消登录等待", false)
 			tab.Close()
-			if detectedValid {
-				a.persistInteractiveLogin(site, tab, observedLoginPage, observedExternalHosts)
-				a.bumpGen(st)
-				a.repo.SetSiteStatus(site.ID, "valid", "", true)
-				log.Printf("已结束登录等待并保留有效登录态：%s", site.Origin)
-			} else {
-				a.repo.SetSiteError(site.ID, "已取消登录等待")
-				log.Printf("已取消登录等待：%s", site.Origin)
-			}
 			return
 		}
 		if time.Now().After(end) {
-			if detectedValid {
-				a.persistInteractiveLogin(site, tab, observedLoginPage, observedExternalHosts)
-				a.bumpGen(st)
-				a.repo.SetSiteStatus(site.ID, "valid", "", true)
-				log.Printf("%s：登录监听结束（已保留有效登录态）", site.Origin)
-				return
-			}
-			msg := "登录等待超时（" + formatLoginWait(a.loginWait()) + "）"
-			if miss := a.missingSiteHeaders(site); len(miss) > 0 {
-				msg += "，尚未收获请求头：" + strings.Join(miss, "、")
-			}
-			a.repo.SetSiteStatus(site.ID, "invalid", msg, false)
-			log.Printf("%s：%s", site.Origin, msg)
+			finish("登录等待超时（"+formatLoginWait(a.loginWait())+"）", false)
 			return
 		}
 		if bs != nil && !bs.Alive() {
-			finalizeClosed()
+			finish("登录窗口已关闭", true)
 			return
 		}
 		pi, err := tab.Info()
 		if err != nil {
 			fails++
 			if fails > 5 {
-				finalizeClosed()
+				syncCookies()
+				finish("登录窗口已关闭", true)
 				return
 			}
 			continue
@@ -816,28 +855,58 @@ func (a *Service) watchLoginWindow(site *sitecfg.Site, st *siteState, bs LoginBr
 			}
 		}
 		// Keep cookies synced while the browser window is open so manual logins are never lost.
-		syncCookies()
+		cs := syncCookies()
 
+		frameHost := pi.WeComLoginFrameHost()
+		if frameHost != "" {
+			if !seenExtHosts[frameHost] {
+				seenExtHosts[frameHost] = true
+				observedExternalHosts = append(observedExternalHosts, frameHost)
+			}
+			waiting("请在窗口中完成企业微信扫码登录")
+		} else if pi.Pass {
+			waiting("请在窗口中完成账号密码登录")
+		}
 		loggedIn := site.LoggedInPage(pi)
-		// Never treat the window as logged in via background CheckSite while it is actively
-		// displaying a password login form or sitting on an external SSO/login host.
-		curHost := sitecfg.HostOf(pi.Href)
-		onLoginPage := pi.Pass || (!onSite && curHost != "" && (site.IsSSOHost(curHost) || site.IsLoginURL(pi.Href)))
-		allowCheckSite := !onLoginPage && (site.CheckURL != "" || (onSite && !site.IsLoginURL(pi.Href)))
-		if !loggedIn && pi.Ready == "complete" && allowCheckSite {
-			if checkedOK && time.Since(lastCheck) < 2*time.Second {
-				loggedIn = true
-			} else if lastCheck.IsZero() || time.Since(lastCheck) >= 2*time.Second {
-				lastCheck = time.Now()
-				if ok, _ := a.CheckSite(site); ok {
-					loggedIn, checkedOK = true, true
-				} else {
-					checkedOK = false
+		canCheckOnClose = !pi.Pass && frameHost == "" && pi.Ready == "complete" && (onSite || loggedIn)
+		if canCheckOnClose && loggedIn {
+			if miss := a.missingSiteHeaders(site); len(miss) > 0 {
+				waiting(missingHeadersMessage(miss))
+				if !didHarvest {
+					didHarvest = true
+					entry, err := browserHTTPURL(site.Entry())
+					if err != nil {
+						entry = site.Origin + "/"
+					}
+					if rerr := tab.Reload(); rerr != nil {
+						_ = tab.Navigate(entry)
+					} else if !credential.SameSite(pi.Href, site.Origin) {
+						_ = tab.Navigate(entry)
+					}
+					log.Printf("%s：已登录，正在刷新页面以收获请求头 %s", site.Origin, strings.Join(miss, "、"))
 				}
+				stableHref = ""
+				detectedValid = false
+				continue
 			}
 		}
-		if !loggedIn {
+		if canCheckOnClose && (site.CheckURL != "" || (!loggedIn && !site.IsLoginURL(pi.Href))) {
+			if pi.Href != lastCheckHref || time.Since(lastCheck) >= 2*time.Second && !detectedValid {
+				lastCheck, lastCheckHref = time.Now(), pi.Href
+				checkedOK, _ = a.checkSite(site)
+			}
+			loggedIn = checkedOK
+		} else if loggedIn {
+			loggedIn = a.hasPageSession(site, pi, cs)
+		}
+		if !loggedIn || !canCheckOnClose {
 			stableHref = ""
+			if detectedValid {
+				detectedValid = false
+				if frameHost == "" && !pi.Pass {
+					waiting("等待重新确认登录状态")
+				}
+			}
 			continue
 		}
 		if stableHref != pi.Href {
@@ -847,30 +916,14 @@ func (a *Service) watchLoginWindow(site *sitecfg.Site, st *siteState, bs LoginBr
 		if time.Since(stableSince) < 300*time.Millisecond {
 			continue
 		}
-		if miss := a.missingSiteHeaders(site); len(miss) > 0 {
-			if !didHarvest {
-				didHarvest = true
-				entry, err := browserHTTPURL(site.Entry())
-				if err != nil {
-					entry = site.Origin + "/"
-				}
-				if rerr := tab.Reload(); rerr != nil {
-					_ = tab.Navigate(entry)
-				} else if !credential.SameSite(pi.Href, site.Origin) {
-					_ = tab.Navigate(entry)
-				}
-				log.Printf("%s：已登录，正在刷新页面以收获请求头 %s", site.Origin, strings.Join(miss, "、"))
-			}
-			continue
-		}
-		if !persistedOnce {
-			persistedOnce = true
+		if !detectedValid {
 			detectedValid = true
 			a.persistInteractiveLogin(site, tab, observedLoginPage, observedExternalHosts)
 			a.bumpGen(st)
 			a.repo.SetSiteStatus(site.ID, "valid", "", true)
 			a.smu.Lock()
 			if st.cancel == cancel {
+				st.verified = true
 				st.pendingMsg = "已检测到登录成功，确认页面正常后请手动关闭浏览器窗口"
 			}
 			a.smu.Unlock()
@@ -893,7 +946,6 @@ func (a *Service) CancelLogin(site *sitecfg.Site) error {
 		return errors.New("当前没有等待中的登录")
 	}
 	ch, tab := st.cancel, st.loginSurf
-	a.smu.Unlock()
 	if ch != nil {
 		select {
 		case <-ch:
@@ -901,6 +953,7 @@ func (a *Service) CancelLogin(site *sitecfg.Site) error {
 			close(ch)
 		}
 	}
+	a.smu.Unlock()
 	if tab != nil {
 		tab.Close()
 	}
@@ -915,29 +968,30 @@ func (a *Service) CancelLogin(site *sitecfg.Site) error {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	a.smu.Lock()
-	st.pending = false
-	a.smu.Unlock()
-	a.repo.SetSiteError(site.ID, "已取消登录等待")
+	// A final probe may still be in flight. Its watcher owns the status and
+	// will release the window before another login attempt can start.
 	return nil
 }
 
 func (a *Service) requiredSiteHeaders(site *sitecfg.Site) []string {
+	required, _ := a.siteHeaderNames(site)
+	return required
+}
+
+// HTTP replay can rebuild some CSRF headers from a scoped cookie. Explicit
+// header bindings in a WS frame always require the actual captured header.
+func (a *Service) siteHeaderNames(site *sitecfg.Site) (required, probe []string) {
 	if a == nil || a.repo == nil || site == nil {
-		return nil
+		return nil, nil
 	}
 	seen := map[string]bool{}
-	var out []string
-	add := func(names ...string) {
+	add := func(mustHarvest bool, names ...string) {
 		for _, n := range names {
 			n = credential.HeaderKey(n)
-			if n == "" || n == "cookie" || n == "authorization" || !credential.IsCredHeader(n) {
+			if n == "" || n == "cookie" || n == "authorization" || n == "proxy-authorization" || !credential.IsCredHeader(n) {
 				continue
 			}
-			if !seen[n] {
-				seen[n] = true
-				out = append(out, n)
-			}
+			seen[n] = seen[n] || mustHarvest
 		}
 	}
 	addRefs := func(parts ...string) {
@@ -947,42 +1001,91 @@ func (a *Service) requiredSiteHeaders(site *sitecfg.Site) []string {
 					continue
 				}
 				if name, ok := credential.HeaderBindingName(g[1]); ok {
-					add(name)
+					add(true, name)
 				}
 			}
 		}
 	}
 	if tools, err := a.repo.ListTools(); err == nil {
+		services := map[string]*execution.EnvService{}
+		envs, _ := a.repo.ListEnvServices()
+		for _, sv := range envs {
+			services[sv.Name] = sv
+		}
+		var cookies []Cookie
 		for _, t := range tools {
-			if !credential.SameSite(credential.Origin(t.URL), site.Origin) {
+			targets := t.TargetsForSite(site.Origin, services[strings.TrimSpace(t.Config.EnvService)])
+			if len(targets) == 0 {
 				continue
 			}
-			addRefs(t.URL, t.Body)
+			addRefs(t.Body)
+			for _, target := range targets {
+				addRefs(target.URL)
+			}
 			for _, v := range t.Headers {
 				addRefs(v)
 			}
 			for _, msg := range t.Config.Messages {
 				addRefs(msg)
 			}
-			add(t.CredHeaders...)
+			for _, name := range t.CredHeaders {
+				if execution.IsWSMethod(t.Method) || !IsCSRFField(name) {
+					add(true, name)
+					continue
+				}
+				if cookies == nil {
+					cookies = a.repo.AllCookies()
+				}
+				for _, target := range targets {
+					_, matched := execution.CookieHeader(cookies, target.URL)
+					add(execution.CookieCSRFValue(name, matched) == "", name)
+				}
+			}
 		}
 	}
-	for _, binding := range a.options.MiddlewareBindings() {
-		if credential.SameSite(credential.Origin(binding.URL), site.Origin) {
-			add(binding.Names...)
-		}
+	for _, binding := range a.MiddlewareBySite()[site.Origin] {
+		add(true, binding.Names...)
 	}
 
 	if site.Form.Request != nil {
-		add(site.Form.Request.CredHeaders...)
+		// Replay obtains login-form CSRF tokens from the form or cookie jar.
+		// The probe may use a saved header, but a login-only token is not a
+		// prerequisite for executing business tools after login.
+		add(false, site.Form.Request.CredHeaders...)
 	}
-	return out
+	for name, mustHarvest := range seen {
+		probe = append(probe, name)
+		if mustHarvest {
+			required = append(required, name)
+		}
+	}
+	sort.Strings(required)
+	sort.Strings(probe)
+	return required, probe
+}
+
+func missingHeadersMessage(names []string) string {
+	return "缺少工具需要的请求头 " + strings.Join(names, "、") + "。请在登录窗口进入对应的业务页面，等请求头保存后再关闭窗口"
+}
+
+// Called after all required tool headers are present. Without an explicit
+// check URL, a rendered page still needs evidence for this site.
+func (a *Service) hasPageSession(site *sitecfg.Site, pi sitecfg.PageInfo, cookies []Cookie) bool {
+	if site.SuccessURL != "" {
+		return true // LoggedInPage already matched the configured rule.
+	}
+	ch, _ := execution.CookieHeader(cookies, pi.Href)
+	return strings.TrimSpace(pi.Text) != "" && (ch != "" || len(a.requiredSiteHeaders(site)) > 0)
 }
 
 func (a *Service) missingSiteHeaders(site *sitecfg.Site) []string {
+	return a.missingHeaders(site.Origin, a.requiredSiteHeaders(site))
+}
+
+func (a *Service) missingHeaders(origin string, names []string) []string {
 	var miss []string
-	for _, name := range a.requiredSiteHeaders(site) {
-		if _, err := a.GetSiteHeader(site.Origin, name); err != nil {
+	for _, name := range names {
+		if _, err := a.GetSiteHeader(origin, name); err != nil {
 			miss = append(miss, name)
 		}
 	}
@@ -1327,25 +1430,34 @@ func isEmptySPAShell(body, contentType string) bool {
 
 // CheckSite tells whether the saved login state is still valid (no re-login).
 func (a *Service) CheckSite(site *sitecfg.Site) (bool, string) {
+	if err := a.pendingErr(site, a.state(site.Origin), true); err != nil {
+		return false, err.Error()
+	}
+	ok, msg := a.checkSite(site)
+	status := "invalid"
+	if ok {
+		status = "valid"
+	}
+	a.repo.SetSiteStatus(site.ID, status, msg, false)
+	return ok, msg
+}
+
+// checkSite is also used while a login window is open. Only the caller that
+// owns the login attempt publishes the resulting state.
+func (a *Service) checkSite(site *sitecfg.Site) (bool, string) {
 	u := site.CheckURL
 	if u == "" {
 		u = site.Origin + "/"
 	}
+	reqHeaders, probeHeaders := a.siteHeaderNames(site)
+	if miss := a.missingHeaders(site.Origin, reqHeaders); len(miss) > 0 {
+		return false, missingHeadersMessage(miss)
+	}
 	cs, _ := a.browsers.CookiesFor(u)
-	reqHeaders := a.requiredSiteHeaders(site)
-	hasHeader := false
-	for _, name := range reqHeaders {
-		if _, err := a.GetSiteHeader(u, name); err == nil {
-			hasHeader = true
-			break
-		}
+	if ch, _ := execution.CookieHeader(cs, u); site.CheckURL == "" && ch == "" && len(reqHeaders) == 0 {
+		return false, "本地尚无该站点登录 Cookie"
 	}
-	if site.CheckURL == "" && len(cs) == 0 && !hasHeader {
-		why := "本地尚无该站点登录 Cookie"
-		a.repo.SetSiteStatus(site.ID, "invalid", why, false)
-		return false, why
-	}
-	t := &Tool{Method: "GET", Headers: map[string]string{"Accept": "text/html,application/json,*/*"}, CredHeaders: reqHeaders}
+	t := &Tool{Method: "GET", Headers: map[string]string{"Accept": "text/html,application/json,*/*"}, CredHeaders: probeHeaders}
 	res, err := a.options.Probe(t, "GET", u, t.Headers, "", cs, "")
 	if err != nil || res.Error != "" {
 		msg := "请求失败"
@@ -1357,20 +1469,19 @@ func (a *Service) CheckSite(site *sitecfg.Site) (bool, string) {
 		return false, msg
 	}
 	ct := execution.HeaderGet(res.Headers, "Content-Type")
-	if res.Status >= 200 && res.Status < 300 && isEmptySPAShell(res.Body, ct) {
+	if bad, why := site.NotLoggedIn(res.Status, res.Body, ct, res.Redirects(), u); bad {
+		return false, why
+	}
+	if res.Status < 200 || res.Status >= 300 {
+		return false, fmt.Sprintf("检测地址返回 HTTP %d，无法确认登录状态", res.Status)
+	}
+	if isEmptySPAShell(res.Body, ct) {
 		why := "首页是未鉴权的前端单页壳，无法仅凭首页判断登录状态，请在登录中心配置「检测地址」"
 		if site.CheckURL != "" {
 			why = "检测地址返回的是未鉴权的前端单页壳（HTML），无法判断登录状态，请改配需要登录态的后端接口或留空"
 		}
-		a.repo.SetSiteStatus(site.ID, "invalid", why, false)
 		return false, why
 	}
-	bad, why := site.NotLoggedIn(res.Status, res.Body, ct, res.Redirects(), u)
-	if bad {
-		a.repo.SetSiteStatus(site.ID, "invalid", why, false)
-		return false, why
-	}
-	a.repo.SetSiteStatus(site.ID, "valid", "", false)
 	return true, ""
 }
 
@@ -1518,7 +1629,7 @@ func (a *Service) persistInteractiveLogin(site *sitecfg.Site, tab Surface, login
 		a.ResetSiteFailures()
 		return
 	}
-	if hasCapture || len(externalHosts) > 0 {
+	if len(externalHosts) > 0 {
 		changed := false
 		// Do not silently overwrite an explicitly configured password-login site (with saved credentials)
 		// back to wecom_sso just because an interactive window did not capture a newly typed password.
@@ -1544,9 +1655,8 @@ func (a *Service) persistInteractiveLogin(site *sitecfg.Site, tab Surface, login
 	}
 }
 
-// SmartOpenLogin first performs a non-interactive cold re-login check (unless force is true).
-// If the check succeeds, it reports AlreadyValid without opening a browser window.
-// Otherwise it clears the site's stale login state and opens a visible browser window to record new credentials or SSO state.
+// SmartOpenLogin preserves the current browser session when it only needs to
+// capture tool headers. A forced open still starts a fresh account login.
 func (a *Service) SmartOpenLogin(site *sitecfg.Site, force bool) (*OpenLoginResult, error) {
 	if site == nil {
 		return nil, errors.New("站点不存在")
@@ -1564,11 +1674,18 @@ func (a *Service) SmartOpenLogin(site *sitecfg.Site, force bool) (*OpenLoginResu
 	}
 	a.smu.Unlock()
 
+	var miss []string
 	if !force {
+		miss = a.missingSiteHeaders(site)
+	}
+	if !force && len(miss) == 0 {
 		a.ResetSiteFailures()
 		err := a.Relogin(site, a.Generation(site.Origin), true, false)
 		if err == nil {
-			ok, _ := a.CheckSite(site)
+			ok := site.CheckURL != ""
+			if !ok {
+				ok, _ = a.CheckSite(site)
+			}
 			if ok {
 				if site.ID != 0 && a.repo != nil {
 					if fresh, gerr := a.repo.GetSite(site.ID); gerr == nil && fresh != nil {
@@ -1579,22 +1696,30 @@ func (a *Service) SmartOpenLogin(site *sitecfg.Site, force bool) (*OpenLoginResu
 					Opened:       false,
 					AlreadyValid: true,
 					Method:       site.Method,
-					Message:      "当前登录及自动重登配置已验证通过，工具调用时不会报登录失效，无需重新登录。",
+					Message:      "当前登录态和自动重登配置已通过检测。",
 				}, nil
 			}
 		}
 		a.ResetSiteFailures()
 	}
 
-	a.ClearSiteState(site.Origin, true)
-
-	if err := a.popLogin(site, st, &needUser{url: site.Entry(), reason: "manual"}, false); err != nil {
+	nu := &needUser{url: site.Entry(), reason: "manual"}
+	message := "已打开浏览器登录窗口，完成登录并确认页面正常后请手动关闭窗口（系统会自动保存登录态与配置）"
+	if len(miss) > 0 {
+		nu.reason, nu.detail = "headers", missingHeadersMessage(miss)
+		a.repo.SetSiteStatus(site.ID, "invalid", nu.detail, false)
+		message = nu.detail
+	} else {
+		a.ClearSiteState(site.Origin, force || site.Method == sitecfg.MethodForm)
+		a.repo.SetSiteStatus(site.ID, "unknown", "等待浏览器登录", false)
+	}
+	if err := a.popLogin(site, st, nu, false); err != nil {
 		return nil, err
 	}
 	return &OpenLoginResult{
 		Opened:       true,
 		AlreadyValid: false,
 		Method:       site.Method,
-		Message:      "已打开浏览器登录窗口，完成登录并确认页面正常后请手动关闭窗口（系统会自动保存登录态与配置）",
+		Message:      message,
 	}, nil
 }

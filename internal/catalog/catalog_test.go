@@ -18,7 +18,7 @@ func (m *memoryRepository) SaveTool(t *execution.Tool) error {
 	m.saved = append(m.saved, t)
 	return nil
 }
-func (m *memoryRepository) EnsureSite(raw string) *site.Site {
+func (m *memoryRepository) EnsureConfiguredSite(raw string) *site.Site {
 	m.sites = append(m.sites, raw)
 	return nil
 }

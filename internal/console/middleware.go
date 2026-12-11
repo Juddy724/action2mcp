@@ -140,7 +140,7 @@ func (a *Server) registerMW(mux *http.ServeMux) {
 			return
 		}
 		if m.Type == "websocket" && strings.TrimSpace(m.Config.URL) != "" {
-			a.store.EnsureSite(m.Config.URL)
+			a.store.EnsureConfiguredSite(m.Config.URL)
 		}
 		a.dropDriver(m.ID)
 		a.toolsChanged()

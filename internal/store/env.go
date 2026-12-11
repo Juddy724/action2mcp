@@ -159,7 +159,7 @@ func (s *Store) SaveEnvService(sv *execution.EnvService) error {
 	}
 	// Ensure sites outside the write transaction because SQLite uses MaxOpenConns(1).
 	for _, e := range sv.Envs {
-		s.EnsureSite(e.BaseURL)
+		s.EnsureConfiguredSite(e.BaseURL)
 	}
 	return nil
 }

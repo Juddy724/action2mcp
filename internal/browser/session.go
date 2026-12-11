@@ -80,9 +80,10 @@ type Session struct {
 	headless bool
 
 	mu       sync.Mutex
-	pages    map[string]string        // sessionId -> targetId
+	pages    map[string]string // sessionId -> targetId
 	capture  *recording.Capture
 	closed   chan struct{}
+	exited   <-chan struct{}
 	scripts  map[string]string        // sessionId -> script identifier for overlay
 	captured map[string]CapturedCreds // sessionId -> captured login credentials
 	firstPg  chan string
@@ -167,7 +168,7 @@ func (a *Manager) Launch(headless bool) (*Session, error) {
 		cmd.Process.Kill()
 		return nil, fmt.Errorf("连接浏览器失败: %v", err)
 	}
-	bs := &Session{owner: a, cmd: cmd, conn: conn, headless: headless, pages: map[string]string{}, closed: make(chan struct{}), scripts: map[string]string{}, captured: map[string]CapturedCreds{}, firstPg: make(chan string, 1)}
+	bs := &Session{owner: a, cmd: cmd, conn: conn, headless: headless, pages: map[string]string{}, closed: make(chan struct{}), exited: exited, scripts: map[string]string{}, captured: map[string]CapturedCreds{}, firstPg: make(chan string, 1)}
 	bs.capture = a.newCapture(bs)
 	go bs.loop(exited)
 	if !headless {
@@ -435,11 +436,19 @@ func (bs *Session) cookiesForContext(browserContextID string) ([]Cookie, error) 
 
 func (bs *Session) Close() {
 	bs.call("", "Browser.close", nil, nil)
+	// Chrome may still be flushing the shared profile after CDP disconnects.
+	// Wait for the process before another login window reopens that profile.
+	done := bs.exited
+	if done == nil {
+		done = bs.closed
+	}
 	select {
-	case <-bs.closed:
+	case <-done:
 	case <-time.After(5 * time.Second):
 		if bs.cmd != nil && bs.cmd.Process != nil {
-			bs.cmd.Process.Kill()
+			if bs.cmd.Process.Kill() == nil && bs.exited != nil {
+				<-bs.exited
+			}
 		}
 	}
 }

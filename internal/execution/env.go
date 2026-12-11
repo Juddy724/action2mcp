@@ -34,6 +34,40 @@ type EnvService struct {
 	UpdatedAt   string     `json:"updated_at,omitempty"`
 }
 
+// SiteTarget is a request destination for one selectable environment, or for a fixed URL.
+type SiteTarget struct {
+	URL string
+	Env string
+}
+
+// TargetsForSite follows the same URL rewrite as execution. A bound tool can
+// only reach its configured environments, even if it was recorded elsewhere.
+func (t *Tool) TargetsForSite(origin string, service *EnvService) []SiteTarget {
+	if IsFlowMethod(t.Method) {
+		return nil
+	}
+	if strings.TrimSpace(t.Config.EnvService) == "" {
+		if credential.Origin(t.URL) == origin {
+			return []SiteTarget{{URL: t.URL}}
+		}
+		return nil
+	}
+	if service == nil {
+		return nil
+	}
+	var targets []SiteTarget
+	for _, env := range service.Envs {
+		if credential.Origin(env.BaseURL) != origin {
+			continue
+		}
+		target, _, _, err := RewriteToolURL(t.URL, IsWSMethod(t.Method), service, env)
+		if err == nil {
+			targets = append(targets, SiteTarget{URL: target, Env: env.Key})
+		}
+	}
+	return targets
+}
+
 // NormalizeBaseURL validates and normalizes an explicit http(s) or ws(s) base URL
 // (supporting IP, non-default ports and optional path prefix without query/fragment).
 func NormalizeBaseURL(raw string) (string, error) {

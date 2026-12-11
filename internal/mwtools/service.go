@@ -83,6 +83,21 @@ type ToolDef struct {
 	Mode             string
 }
 
+func (d ToolDef) appliesTo(m *mwconfig.Middleware) bool {
+	return d.Type == m.Type && (d.Mode == "" || d.Mode == m.Config.EffectiveWSMode())
+}
+
+// ToolNamesFor lists the MCP entry points for a middleware configuration.
+func ToolNamesFor(m *mwconfig.Middleware) []string {
+	var names []string
+	for _, d := range mwToolDefs() {
+		if d.appliesTo(m) {
+			names = append(names, d.Name)
+		}
+	}
+	return names
+}
+
 func mwToolDefs() []ToolDef {
 	str := func(d string) map[string]any { return map[string]any{"type": "string", "description": d} }
 	return []ToolDef{
@@ -294,21 +309,13 @@ func (a *Service) ToolList() []map[string]any {
 
 // mwToolListFor builds the middleware tool entries for the given middleware (pack names for the description).
 func (a *Service) ToolListFor(ms []*mwconfig.Middleware, packs map[int64][]string) []map[string]any {
-	byType := map[string][]*mwconfig.Middleware{}
-	for _, m := range ms {
-		byType[m.Type] = append(byType[m.Type], m)
-	}
 	out := []map[string]any{}
 	for _, d := range mwToolDefs() {
-		list := byType[d.Type]
-		if d.Mode != "" {
-			filtered := []*mwconfig.Middleware{}
-			for _, m := range list {
-				if m.Config.EffectiveWSMode() == d.Mode {
-					filtered = append(filtered, m)
-				}
+		var list []*mwconfig.Middleware
+		for _, m := range ms {
+			if d.appliesTo(m) {
+				list = append(list, m)
 			}
-			list = filtered
 		}
 		if len(list) == 0 {
 			continue
@@ -435,10 +442,7 @@ func (a *Service) Call(ctx context.Context, client, tool string, args map[string
 	var candidates []*mwconfig.Middleware
 	avail := []string{}
 	for _, x := range ms {
-		if x.Type != def.Type {
-			continue
-		}
-		if def.Mode != "" && x.Config.EffectiveWSMode() != def.Mode {
+		if !def.appliesTo(x) {
 			continue
 		}
 		candidates = append(candidates, x)

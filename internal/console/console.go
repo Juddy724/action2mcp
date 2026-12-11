@@ -38,6 +38,7 @@ type Login interface {
 	ResetSiteFailures()
 	SmartOpenLogin(site *site.Site, force bool) (*login.OpenLoginResult, error)
 	Snapshot(origin string) login.Snapshot
+	MiddlewareBySite() map[string][]login.MiddlewareBinding
 }
 
 // consoleOptions wires the local web console. Store and Vault are the

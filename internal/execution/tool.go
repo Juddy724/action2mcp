@@ -898,6 +898,23 @@ func CookieHeader(cs []Cookie, rawURL string) (string, []Cookie) {
 	return strings.Join(parts, "; "), m
 }
 
+// CookieCSRFValue returns the token HTTP replay can derive from cookies
+// already matched to the request URL.
+func CookieCSRFValue(name string, matched []Cookie) string {
+	name = strings.ToLower(name)
+	if !strings.Contains(name, "csrf") && !strings.Contains(name, "xsrf") {
+		return ""
+	}
+	for _, c := range matched {
+		key := strings.ToLower(c.Name)
+		if strings.Contains(key, "csrf") || strings.Contains(key, "xsrf") {
+			v, _ := url.QueryUnescape(c.Value)
+			return v
+		}
+	}
+	return ""
+}
+
 type CallResult struct {
 	Status      int               `json:"status"`
 	Body        string            `json:"body"`
@@ -1035,7 +1052,9 @@ func (a *Engine) send(p *PreparedCall, secrets *[]string) (*CallResult, error) {
 	}
 	bad, why := session.NotLoggedIn(res.Status, res.Body, HeaderGet(res.Headers, "Content-Type"), res.hops, u)
 	if !bad {
-		session.MarkValid()
+		if res.Status >= 200 && res.Status < 300 {
+			session.MarkValid()
+		}
 		return res, nil
 	}
 	if a.debug != nil {
@@ -1087,19 +1106,9 @@ func (a *Engine) callHTTP(t *Tool, method, u string, headers map[string]string, 
 	}
 	// re-create CSRF-style headers from cookies with similar names
 	for _, h := range t.CredHeaders {
-		if h == "cookie" {
-			continue
-		}
-		if strings.Contains(h, "csrf") || strings.Contains(h, "xsrf") {
-			for _, c := range matched {
-				ln := strings.ToLower(c.Name)
-				if strings.Contains(ln, "csrf") || strings.Contains(ln, "xsrf") {
-					v, _ := url.QueryUnescape(c.Value)
-					req.Header.Set(h, v)
-					RememberCookieValue(secrets, v)
-					break
-				}
-			}
+		if v := CookieCSRFValue(h, matched); v != "" {
+			req.Header.Set(h, v)
+			RememberCookieValue(secrets, v)
 		}
 	}
 	// Recorded tools (and CheckSite probes) keep credential header names separately from replayable headers.

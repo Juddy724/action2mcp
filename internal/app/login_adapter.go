@@ -31,7 +31,9 @@ func (a *App) loginMiddlewareBindings() []login.MiddlewareBinding {
 	var out []login.MiddlewareBinding
 	for _, m := range ms {
 		if m.Type == "websocket" {
-			out = append(out, login.MiddlewareBinding{URL: m.Config.URL, Names: mwtools.HeaderRefs(m)})
+			out = append(out, login.MiddlewareBinding{
+				Name: m.Name, URL: m.Config.URL, Names: mwtools.HeaderRefs(m), Tools: mwtools.ToolNamesFor(m),
+			})
 		}
 	}
 	return out

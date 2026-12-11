@@ -51,13 +51,20 @@ func (bs *Session) OpenTab(u string, background bool) (*Tab, error) {
 	}
 	t := &Tab{bs: bs, targetID: r.TargetID, session: at.SessionID}
 	if bs.headless {
+		// Headless login tabs attach explicitly. The first document may issue
+		// its only authenticated request before asynchronous page setup runs.
+		if err := bs.call(t.session, "Network.enable", map[string]any{"maxPostDataSize": 262144}, nil); err != nil {
+			t.Close()
+			return nil, err
+		}
 		if ua := bs.userAgent(); ua != "" {
 			bs.call(t.session, "Emulation.setUserAgentOverride", map[string]any{"userAgent": ua, "acceptLanguage": "zh-CN,zh;q=0.9,en;q=0.8"}, nil)
 		}
 	}
 	bs.call(t.session, "Runtime.runIfWaitingForDebugger", nil, nil)
-	if err := bs.call(t.session, "Page.navigate", map[string]any{"url": u}, nil); err != nil {
-		debugf("navigate %s: %v", u, err)
+	if err := t.Navigate(u); err != nil {
+		t.Close()
+		return nil, err
 	}
 	return t, nil
 }
@@ -348,4 +355,8 @@ func (a *Manager) OpenVisibleTab(u string) (*Session, *Tab, error) {
 
 const pageInfoJS = `(function(){var p=null;var ps=document.querySelectorAll('input[type=password]');for(var i=0;i<ps.length;i++){var e=ps[i];if(e.offsetParent!==null||e.getClientRects().length){p=e;break}}
 var t='';try{t=(document.body&&document.body.innerText||'').slice(0,3000)}catch(e){}
-return JSON.stringify({h:location.href,r:document.readyState,p:!!p,t:t})})()`
+var frames=Array.from(document.querySelectorAll('iframe[src]')).filter(f=>{
+  var r=f.getBoundingClientRect(),s=getComputedStyle(f);
+  return r.width>0&&r.height>0&&s.visibility==='visible'&&s.opacity!=='0';
+}).map(f=>{try{var u=new URL(f.src);return u.origin+u.pathname}catch(e){return ''}});
+return JSON.stringify({h:location.href,r:document.readyState,p:!!p,t:t,f:frames})})()`
