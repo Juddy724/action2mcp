@@ -2273,12 +2273,19 @@ async function pageVault(app) {
       <p class="muted small">按「服务」管理不同环境（如 <code>dev</code> / <code>test</code> / <code>prod</code>）的基础地址映射，同时支持 <code>http://</code>、<code>https://</code>（含 IP、端口、路径前缀）以及 <code>ws://</code> / <code>wss://</code>。
       同一流程包里即便有多个不同域名的工具，只要绑定各自的服务环境，AI 调用时只需传入逻辑环境名（如 <code>test</code>），系统会自动路由到对应服务的真实地址并自动隔离「登录中心」会话。</p>
       ${ENV_SERVICES.length === 0 ? '<div class="empty">还没有服务环境。点击下方「＋ 新建服务环境」，让同一个接口一套工具同时覆盖开发、测试、生产环境（无需再录制多份工具）。</div>' : `
-      <table><thead><tr><th>服务名称</th><th>环境地址映射</th><th>已绑定工具</th><th></th></tr></thead><tbody>
+      <table class="env-svc-table">
+        <colgroup>
+          <col class="esv-col-name">
+          <col class="esv-col-envs">
+          <col class="esv-col-tools">
+          <col class="esv-col-act">
+        </colgroup>
+        <thead><tr><th>服务名称</th><th>环境地址映射</th><th>已绑定工具</th><th></th></tr></thead><tbody>
       ${ENV_SERVICES.map(sv => {
         const bound = sv.bound_tools || [];
         const matched = sv.matched_unbound_tools || [];
         return `<tr>
-          <td style="min-width:160px">
+          <td>
             <b>${esc(sv.name)}</b>
             <div class="muted small">${esc(sv.description || '')}</div>
             <div class="small" style="margin-top:4px">${sv.env_required ? '<span class="badge tools-st-approval">必传环境参数</span>' : `<span class="badge">默认: ${esc(sv.default_env || (sv.envs[0] && sv.envs[0].key) || '')}</span>`}</div>
@@ -2289,7 +2296,7 @@ async function pageVault(app) {
               return `<div class="env-list-row"><span class="env-tag">${esc(e.key)}${e.label ? ' · ' + esc(e.label) : ''}${isDef ? ' ★默认' : ''}</span> <code class="small">${esc(e.base_url)}</code></div>`;
             }).join('')}</div>
           </td>
-          <td style="min-width:170px">
+          <td class="env-svc-tools">
             <div><b>${bound.length}</b> 个工具${bound.length ? `<div class="muted small mono">${bound.slice(0, 4).map(t => esc(t.name)).join('、')}${bound.length > 4 ? ` 等 ${bound.length} 个` : ''}</div>` : ''}</div>
             ${matched.length ? `<div style="margin-top:6px"><button type="button" class="sm pri" onclick="bindMatchedEnvTools(${sv.id})" title="${matched.map(t => esc(t.name + ' (' + t.url + ')')).join('\n')}">⚡ 一键绑定 ${matched.length} 个同域名工具</button></div>` : ''}
           </td>
