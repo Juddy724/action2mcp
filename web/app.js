@@ -2344,7 +2344,7 @@ function renderEnvFormRows(rows, defIdx) {
   if (!box) return;
   box.innerHTML = rows.map((r, i) => `
     <tr class="env-row">
-      <td style="text-align:center"><input type="radio" name="es-def" value="${i}" ${i === defIdx ? 'checked' : ''} title="设为默认环境"></td>
+      <td><input type="radio" name="es-def" value="${i}" ${i === defIdx ? 'checked' : ''} title="设为默认环境"></td>
       <td><input class="es-key mono" value="${esc(r.key)}" placeholder="dev / test / prod"></td>
       <td><input class="es-label" value="${esc(r.label || '')}" placeholder="线下开发 / 测试 / 生产"></td>
       <td><input class="es-url mono" value="${esc(r.base_url)}" placeholder="http://10.0.1.5:8080 或 https://api.example.com"></td>
@@ -2381,14 +2381,22 @@ function editEnvService(id) {
   let defIdx = rows.findIndex(r => r.key === sv.default_env);
   if (defIdx < 0) defIdx = 0;
   openModal(`
+  <div class="env-service-modal">
   <h2>${id ? '编辑服务环境' : '新建服务环境'}</h2>
   <div class="form-grid">
     <label>服务名称 *</label><input id="es-name" value="${esc(sv.name)}" placeholder="例如：订单服务 / order-service（可中文或英文，同一服务下多个接口共用）">
     <label>说明</label><input id="es-desc" value="${esc(sv.description || '')}" placeholder="可选，如：订单中心各环境接口地址映射">
     <label>环境地址 *</label>
     <div>
-      <table class="ds-table env-table">
-        <thead><tr><th style="width:46px;text-align:center">默认</th><th style="width:120px">环境标识 *</th><th style="width:130px">显示名</th><th>基础地址（支持 http:// / https:// / 端口 / 前缀）*</th><th style="width:42px"></th></tr></thead>
+      <table class="env-table">
+        <colgroup>
+          <col class="es-col-def">
+          <col class="es-col-key">
+          <col class="es-col-label">
+          <col class="es-col-url">
+          <col class="es-col-act">
+        </colgroup>
+        <thead><tr><th>默认</th><th>环境标识 *</th><th>显示名</th><th>基础地址 * <span class="muted" style="font-weight:400">（http:// 或 https://，支持端口/路径前缀）</span></th><th></th></tr></thead>
         <tbody id="es-rows"></tbody>
       </table>
       <div class="row" style="margin-top:8px">
@@ -2399,7 +2407,8 @@ function editEnvService(id) {
     <label>调用校验</label>
     <label class="chk"><input type="checkbox" id="es-required" ${sv.env_required ? 'checked' : ''}> 要求 AI 每次必须显式传入环境参数（不走默认环境）</label>
   </div>
-  <div class="row" style="margin-top:18px;justify-content:flex-end"><button type="button" onclick="closeModal()">取消</button><button type="button" class="pri big" onclick="saveEnvService(${id})">保存服务环境</button></div>`);
+  <div class="row" style="margin-top:18px;justify-content:flex-end"><button type="button" onclick="closeModal()">取消</button><button type="button" class="pri big" onclick="saveEnvService(${id})">保存服务环境</button></div>
+  </div>`);
   renderEnvFormRows(rows, defIdx);
 }
 async function saveEnvService(id) {
