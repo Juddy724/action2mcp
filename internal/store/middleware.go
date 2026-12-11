@@ -2,6 +2,7 @@ package store
 
 import (
 	"action2mcp/internal/mwconfig"
+	"action2mcp/internal/pagination"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -118,30 +119,48 @@ func (s *Store) ExposedMiddleware() ([]*mwconfig.Middleware, map[int64][]string)
 	return out, names
 }
 
+const listAuditSQL = `SELECT id,ts,client,mw,tool,action,perm,allowed,result,ms FROM mw_audit`
+
+func auditFilter(mw string) (string, []any) {
+	if mw != "" {
+		return ` WHERE mw=?`, []any{mw}
+	}
+	return "", nil
+}
+
+func scanAudit(rows *sql.Rows) (AuditEntry, error) {
+	var e AuditEntry
+	var allowed int
+	err := rows.Scan(&e.ID, &e.TS, &e.Client, &e.MW, &e.Tool, &e.Action, &e.Perm, &allowed, &e.Result, &e.MS)
+	e.Allowed = allowed != 0
+	return e, err
+}
+
 func (s *Store) ListAudit(mw string, limit int) []AuditEntry {
 	if limit <= 0 || limit > 1000 {
 		limit = 200
 	}
-	var rows *sql.Rows
-	var err error
-	if mw != "" {
-		rows, err = s.db.Query(`SELECT id,ts,client,mw,tool,action,perm,allowed,result,ms FROM mw_audit WHERE mw=? ORDER BY id DESC LIMIT ?`, mw, limit)
-	} else {
-		rows, err = s.db.Query(`SELECT id,ts,client,mw,tool,action,perm,allowed,result,ms FROM mw_audit ORDER BY id DESC LIMIT ?`, limit)
-	}
+	where, args := auditFilter(mw)
+	rows, err := s.db.Query(listAuditSQL+where+` ORDER BY id DESC LIMIT ?`, append(args, limit)...)
 	out := []AuditEntry{}
 	if err != nil {
 		return out
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var e AuditEntry
-		var al int
-		rows.Scan(&e.ID, &e.TS, &e.Client, &e.MW, &e.Tool, &e.Action, &e.Perm, &al, &e.Result, &e.MS)
-		e.Allowed = al != 0
+		e, err := scanAudit(rows)
+		if err != nil {
+			break
+		}
 		out = append(out, e)
 	}
 	return out
+}
+
+func (s *Store) AuditPage(mw string, page pagination.Request) (pagination.Result[AuditEntry], error) {
+	where, args := auditFilter(mw)
+	return pagination.Query(s.db, page, `SELECT COUNT(*) FROM mw_audit`+where,
+		listAuditSQL+where+` ORDER BY id DESC`, scanAudit, args...)
 }
 
 // AppendAudit stores one already-scrubbed/clipped audit row and keeps the newest 5000.

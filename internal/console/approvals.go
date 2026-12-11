@@ -2,6 +2,7 @@ package console
 
 import (
 	"action2mcp/internal/approval"
+	"action2mcp/internal/pagination"
 	"errors"
 	"mime"
 	"net"
@@ -63,9 +64,29 @@ func (a *Server) registerApprovals(mux *http.ServeMux) {
 			writeErr(w, 400, err)
 			return
 		}
+		page, requested, valid := requestedPage(w, r)
+		if !valid {
+			return
+		}
+		if requested && in.Status == "history" {
+			result, err := a.store.Approvals.HistoryPage(page)
+			if err != nil {
+				writeApprovalErr(w, err)
+				return
+			}
+			writeJSON(w, 200, result)
+			return
+		}
+		if requested {
+			in.Limit = 1000
+		}
 		rows, err := a.approvals().List(in.Status, in.Limit)
 		if err != nil {
 			writeApprovalErr(w, err)
+			return
+		}
+		if requested {
+			writeJSON(w, 200, pagination.Slice(page, rows))
 			return
 		}
 		writeJSON(w, 200, rows)

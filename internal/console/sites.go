@@ -120,7 +120,7 @@ func (a *Server) registerV2(mux *http.ServeMux) {
 			}
 			out = append(out, item{it, u})
 		}
-		writeJSON(w, 200, map[string]any{"items": out, "can_reveal": isLoopback(r)})
+		writeListView(w, r, out, map[string]any{"can_reveal": isLoopback(r)})
 	})
 	saveVault := func(w http.ResponseWriter, r *http.Request, id int64) {
 		var in struct {
@@ -167,7 +167,7 @@ func (a *Server) registerV2(mux *http.ServeMux) {
 
 	// ---------- 登录中心 ----------
 	mux.HandleFunc("GET /api/sites", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, a.siteViews())
+		writeList(w, r, a.siteViews())
 	})
 	saveSite := func(w http.ResponseWriter, r *http.Request, id int64) {
 		var s sitecfg.Site

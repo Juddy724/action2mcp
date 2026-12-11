@@ -8,7 +8,7 @@ import (
 )
 
 func TestEmbeddedFilesMatchDisk(t *testing.T) {
-	names := []string{"app.js", "index.html", "style.css"}
+	names := []string{"app.js", "index.html", "style.css", "nav-icons.svg"}
 	for _, name := range names {
 		got, err := fs.ReadFile(FS, name)
 		if err != nil {

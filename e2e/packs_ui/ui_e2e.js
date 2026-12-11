@@ -46,11 +46,16 @@ async function waitNote(label) {
   const before = await toolNames();
   assert(before.includes('log_hours') && !before.includes('submit_daily'), 'MCP before: loaded pack has only log_hours');
 
-  const browser = await puppeteer.launch({ executablePath: '/usr/bin/google-chrome', headless: 'new', args: ['--no-sandbox', '--disable-gpu'], defaultViewport: { width: 1280, height: 1000 } });
+  const browser = await puppeteer.launch({ executablePath: process.env.PUPPETEER_EXECUTABLE_PATH || '/usr/bin/google-chrome', headless: 'new', args: ['--no-sandbox', '--disable-gpu'], defaultViewport: { width: 1280, height: 1000 } });
   page = await browser.newPage();
   page.on('pageerror', e => { console.error('pageerror', e.message); process.exit(1); });
   await page.goto(BASE + '/#/packs', { waitUntil: 'networkidle0' });
-  await page.waitForSelector('[data-add="tools"]');
+  await page.waitForSelector('.pack-list [data-pack-choice]');
+  const packButton = await page.evaluateHandle(name => [...document.querySelectorAll('.pack-list [data-pack-choice]')]
+    .find(button => button.textContent.trim() === name), PACK);
+  assert(packButton.asElement(), 'target pack is listed');
+  await packButton.asElement().click();
+  await page.waitForSelector('.pack:not([hidden]) [data-add="tools"]', { visible: true });
   const cardSel = async () => page.evaluateHandle(n => [...document.querySelectorAll('.pack')].find(c => c.querySelector('b').textContent === n), PACK);
   const chipsIn = async () => page.evaluate(n => { const c = [...document.querySelectorAll('.pack')].find(c => c.querySelector('b').textContent === n);
     return [...c.querySelectorAll('.chip[data-tool]')].map(x => x.dataset.tool); }, PACK);

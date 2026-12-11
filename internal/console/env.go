@@ -81,7 +81,7 @@ func (a *Server) registerEnvServices(mux *http.ServeMux) {
 			writeErr(w, 500, err)
 			return
 		}
-		writeJSON(w, 200, views)
+		writeList(w, r, views)
 	})
 	save := func(w http.ResponseWriter, r *http.Request, id int64) {
 		var sv execution.EnvService

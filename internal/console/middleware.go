@@ -101,8 +101,8 @@ func (a *Server) prepareMW(in *mwInput, id int64) (*mwconfig.Middleware, error) 
 
 func (a *Server) registerMW(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/middleware", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]any{
-			"items": a.mwViews(), "perm_defs": mwconfig.MWPermDefs, "perm_defs_sql_console": mwconfig.MWSQLConsolePerms,
+		writeListView(w, r, a.mwViews(), map[string]any{
+			"perm_defs": mwconfig.MWPermDefs, "perm_defs_sql_console": mwconfig.MWSQLConsolePerms,
 			"type_labels": mwconfig.MWTypeLabel, "mq_kinds": mwconfig.MQKindLabel,
 		})
 	})
@@ -218,8 +218,22 @@ func (a *Server) registerMW(mux *http.ServeMux) {
 		writeJSON(w, 200, map[string]any{"ok": true, "msg": msg, "ms": time.Since(start).Milliseconds()})
 	})
 	mux.HandleFunc("GET /api/middleware/audit", func(w http.ResponseWriter, r *http.Request) {
+		page, requested, valid := requestedPage(w, r)
+		if !valid {
+			return
+		}
+		mw := r.URL.Query().Get("mw")
+		if requested {
+			result, err := a.store.AuditPage(mw, page)
+			if err != nil {
+				writeErr(w, 500, err)
+				return
+			}
+			writeJSON(w, 200, result)
+			return
+		}
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-		writeJSON(w, 200, a.store.ListAudit(r.URL.Query().Get("mw"), limit))
+		writeJSON(w, 200, a.store.ListAudit(mw, limit))
 	})
 	mux.HandleFunc("DELETE /api/middleware/audit", func(w http.ResponseWriter, r *http.Request) {
 		a.store.DB().Exec(`DELETE FROM mw_audit`)

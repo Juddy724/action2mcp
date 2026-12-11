@@ -1,5 +1,4 @@
-// Package web embeds the console assets. Paths are app.js, index.html, and
-// style.css — the same paths the server used after fs.Sub of the old web/ tree.
+// Package web embeds the console assets at package-relative paths.
 package web
 
 import (
@@ -7,7 +6,7 @@ import (
 	"io/fs"
 )
 
-//go:embed app.js index.html style.css
+//go:embed app.js index.html style.css nav-icons.svg
 var files embed.FS
 
 // FS is the console file tree.

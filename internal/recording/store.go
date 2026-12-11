@@ -1,6 +1,7 @@
 package recording
 
 import (
+	"action2mcp/internal/pagination"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -71,25 +72,37 @@ func (s *Store) FinishRecording(id int64) {
 	s.db.Exec(`UPDATE recordings SET status='done', ended_at=? WHERE id=?`, recordNow(), id)
 }
 
-func (s *Store) ListRecordings() ([]Recording, error) {
-	rows, err := s.db.Query(`SELECT r.id,r.name,r.summary,r.start_url,r.status,r.created_at,r.ended_at,
+const listRecordingsSQL = `SELECT r.id,r.name,r.summary,r.start_url,r.status,r.created_at,r.ended_at,
 	 (SELECT COUNT(*) FROM requests q WHERE q.recording_id=r.id),
 	 (SELECT COUNT(*) FROM requests q LEFT JOIN request_notes n ON n.request_id=q.id
 	  WHERE q.recording_id=r.id AND COALESCE(n.noise_override,q.noise)=0)
-	 FROM recordings r ORDER BY r.id DESC`)
+	 FROM recordings r ORDER BY r.id DESC`
+
+func scanRecording(rows *sql.Rows) (Recording, error) {
+	var r Recording
+	err := rows.Scan(&r.ID, &r.Name, &r.Summary, &r.StartURL, &r.Status, &r.CreatedAt, &r.EndedAt, &r.RequestCount, &r.UsefulCount)
+	return r, err
+}
+
+func (s *Store) ListRecordings() ([]Recording, error) {
+	rows, err := s.db.Query(listRecordingsSQL)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := []Recording{}
 	for rows.Next() {
-		var r Recording
-		if err := rows.Scan(&r.ID, &r.Name, &r.Summary, &r.StartURL, &r.Status, &r.CreatedAt, &r.EndedAt, &r.RequestCount, &r.UsefulCount); err != nil {
+		r, err := scanRecording(rows)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) RecordingsPage(page pagination.Request) (pagination.Result[Recording], error) {
+	return pagination.Query(s.db, page, `SELECT COUNT(*) FROM recordings`, listRecordingsSQL, scanRecording)
 }
 
 func (s *Store) GetRecording(id int64) (*Recording, error) {
@@ -142,21 +155,30 @@ func (s *Store) InsertRequest(q *Request) error {
 	return nil
 }
 
+const requestListColumns = `q.id,q.recording_id,q.seq,q.method,q.url,q.resource_type,q.status,q.resp_mime,q.noise,q.noise_reason,q.ts,length(q.req_body),length(q.resp_body)`
+const requestListOrder = ` ORDER BY q.seq,q.id`
+
+func scanRequestRow(rows *sql.Rows) (Request, error) {
+	var q Request
+	var noise int
+	err := rows.Scan(&q.ID, &q.RecordingID, &q.Seq, &q.Method, &q.URL, &q.ResourceType, &q.Status, &q.RespMime, &noise, &q.NoiseReason, &q.TS, &q.ReqSize, &q.RespSize)
+	q.Noise = noise != 0
+	q.NoiseHeuristic = q.Noise
+	return q, err
+}
+
 func (s *Store) ListRequests(recID int64) ([]Request, error) {
-	rows, err := s.db.Query(`SELECT id,recording_id,seq,method,url,resource_type,status,resp_mime,noise,noise_reason,ts,length(req_body),length(resp_body) FROM requests WHERE recording_id=? ORDER BY seq`, recID)
+	rows, err := s.db.Query(`SELECT `+requestListColumns+` FROM requests q WHERE q.recording_id=?`+requestListOrder, recID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := []Request{}
 	for rows.Next() {
-		var q Request
-		var n int
-		if err := rows.Scan(&q.ID, &q.RecordingID, &q.Seq, &q.Method, &q.URL, &q.ResourceType, &q.Status, &q.RespMime, &n, &q.NoiseReason, &q.TS, &q.ReqSize, &q.RespSize); err != nil {
+		q, err := scanRequestRow(rows)
+		if err != nil {
 			return nil, err
 		}
-		q.Noise = n != 0
-		q.NoiseHeuristic = q.Noise
 		out = append(out, q)
 	}
 	return out, rows.Err()

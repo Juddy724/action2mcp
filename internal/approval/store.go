@@ -2,6 +2,7 @@ package approval
 
 import (
 	"action2mcp/internal/domain"
+	"action2mcp/internal/pagination"
 	"database/sql"
 	"encoding/json"
 	"strings"
@@ -121,30 +122,45 @@ func (s *SQLStore) CancelPending() error {
 	return tx.Commit()
 }
 
+const listApprovalSQL = `SELECT id,ts,tool,tool_id,tool_rev,client,args_display,final_args_display,status,feedback,decided_at,result,
+ CASE WHEN COALESCE(result_full,'')<>'' AND result_full<>result THEN 1 ELSE 0 END,title,preview_display,params_json FROM approvals`
+
+func scanApproval(rows *sql.Rows) (Record, error) {
+	var r Record
+	var args, final, preview, params string
+	if err := rows.Scan(&r.ID, &r.TS, &r.Tool, &r.ToolID, &r.ToolRev, &r.Client, &args, &final, &r.Status, &r.Feedback, &r.DecidedAt, &r.Result, &r.HasFullResult, &r.Title, &preview, &params); err != nil {
+		return r, err
+	}
+	json.Unmarshal([]byte(args), &r.ArgsDisplay)
+	json.Unmarshal([]byte(final), &r.FinalArgsDisplay)
+	var p storedPreview
+	json.Unmarshal([]byte(preview), &p)
+	r.Preview, r.PreviewHash, r.Explanation = p.Preview, p.PreviewHash, p.Explanation
+	json.Unmarshal([]byte(params), &r.Params)
+	return r, nil
+}
+
 func (s *SQLStore) List(status string, limit int) ([]Record, error) {
-	rows, err := s.db.Query(`SELECT id,ts,tool,tool_id,tool_rev,client,args_display,final_args_display,status,feedback,decided_at,result,COALESCE(result_full,''),title,preview_display,params_json FROM approvals WHERE (?='all' OR status='pending') ORDER BY id DESC LIMIT ?`, status, limit)
+	rows, err := s.db.Query(listApprovalSQL+` WHERE (?='all' OR status='pending') ORDER BY id DESC LIMIT ?`, status, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := []Record{}
 	for rows.Next() {
-		var r Record
-		var args, final, preview, params string
-		if err := rows.Scan(&r.ID, &r.TS, &r.Tool, &r.ToolID, &r.ToolRev, &r.Client, &args, &final, &r.Status, &r.Feedback, &r.DecidedAt, &r.Result, &r.ResultFull, &r.Title, &preview, &params); err != nil {
+		r, err := scanApproval(rows)
+		if err != nil {
 			return nil, err
 		}
-		r.HasFullResult = r.ResultFull != "" && r.ResultFull != r.Result
-		r.ResultFull = ""
-		json.Unmarshal([]byte(args), &r.ArgsDisplay)
-		json.Unmarshal([]byte(final), &r.FinalArgsDisplay)
-		var p storedPreview
-		json.Unmarshal([]byte(preview), &p)
-		r.Preview, r.PreviewHash, r.Explanation = p.Preview, p.PreviewHash, p.Explanation
-		json.Unmarshal([]byte(params), &r.Params)
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+func (s *SQLStore) HistoryPage(page pagination.Request) (pagination.Result[Record], error) {
+	const where = ` WHERE status<>'pending'`
+	return pagination.Query(s.db, page, `SELECT COUNT(*) FROM approvals`+where,
+		listApprovalSQL+where+` ORDER BY id DESC`, scanApproval)
 }
 
 const (

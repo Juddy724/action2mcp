@@ -17,6 +17,7 @@ Action2MCP remains version **0.6.2**, with database user version **12**. Package
 | `internal/login` | Per-site login generation/semaphore, pending/cooldown/cancellation/window/replay/keepalive runtime; encrypted header SQL and stale-hop generations. Explicit browser/surface, repository, HTTP/probe and middleware-header projection ports; no App/Store/shared-state getters. |
 | `internal/mcp` | Per-transport client identity and loaded-pack state, session expiry, bounded notifications, SSE stream replacement/cleanup and session deletion. Tool discovery/execution lives in `mcpserver`. |
 | `internal/domain` | Parameter and request-preview wire contracts, deterministic argument text conversion. No services or state. |
+| `internal/pagination` | Page limits, result metadata, and consistent SQL count and row queries. |
 | `internal/approval` | Typed approval lifecycle service; private pending map/mutex/nonces/deadlines; durable decisions, bounded whole-argument edits, history/results SQL repository. Execution preview/confirm policy and host notifications are explicit ports. |
 | `internal/result` | HTML cleaning/fallback, alert and JSON business-failure detection, HTTP-only presentation truncation. Operates on a presentation projection, not mutable browser/session/prepared state. |
 | `internal/execution` | Tool models/configuration/draft building, template binding/rendering, complete sensitivity/preview policy, frozen prepared calls, HTTP/WS send/retry/relogin orchestration, WS SQL/EXPLAIN handling, presentation and final secret scrubbing. Login state, cookies/header acquisition and generated-console refresh are explicit ports; no App/Store/browser instance is passed in. |
@@ -40,21 +41,21 @@ Action2MCP remains version **0.6.2**, with database user version **12**. Package
 
 ```text
 cmd/a2m -> app (composition root) -> every feature package below
-console   -> analysis, approval, browser, catalog, credential, domain, execution, invoke, login, mcp, mcpserver, mwconfig, mwtools, recording, site, store, transfer, vault, web
+console   -> analysis, approval, browser, catalog, credential, domain, execution, invoke, login, mcp, mcpserver, mwconfig, mwtools, pagination, recording, site, store, transfer, vault, web
 mcpserver -> analysis, approval, execution, invoke, mcp, mwconfig, mwtools, store
 mwtools   -> credential, execution, invoke, mcp, middleware, mwconfig, site, sqlguard, store, vault
 invoke    -> approval, domain, execution, mwconfig
 analysis  -> credential, domain, execution, login, mcp, recording, site, store, vault
 catalog   -> analysis, execution, mcp, site
 transfer  -> credential, domain, execution, mwconfig, site, store, vault
-store     -> approval, domain, execution, mwconfig, recording, site
+store     -> approval, domain, execution, mwconfig, pagination, recording, site
 mwconfig  -> credential, domain, execution
 browser   -> cdp, credential, domain, execution, recording, site
 login     -> browser, credential, execution, site, vault
-approval  -> domain, vault (argument-size limit only; no Vault instance)
+approval  -> domain, pagination, vault (argument-size limit only; no Vault instance)
 execution -> credential, domain, vault, recording, result, htmlmd, sqlguard
-result -> domain, htmlmd;  site -> credential, recording, domain;  vault -> credential, ahocorasick;  recording -> cdp
-mcp, config, credential, middleware, domain -> no application packages
+result -> domain, htmlmd;  site -> credential, recording, domain;  vault -> credential, ahocorasick;  recording -> cdp, pagination
+mcp, config, credential, middleware, domain, pagination -> no application packages
 ```
 
 `web` is embedded by the console; CDP enters through browser/recording, and HTML presentation/selector dependencies through execution/result. No extracted production package imports app. `TestFeaturePackageDependencyDirection` enforces these boundaries; the Go compiler checks cycles.

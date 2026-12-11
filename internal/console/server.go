@@ -171,6 +171,19 @@ func (a *Server) Handler() http.Handler {
 		writeJSON(w, 200, info)
 	})
 	mux.HandleFunc("GET /api/recordings", func(w http.ResponseWriter, r *http.Request) {
+		page, requested, valid := requestedPage(w, r)
+		if !valid {
+			return
+		}
+		if requested {
+			view, err := a.store.RecordingsPage(page)
+			if err != nil {
+				writeErr(w, 500, err)
+				return
+			}
+			writeJSON(w, 200, view)
+			return
+		}
 		l, err := a.store.ListRecordings()
 		if err != nil {
 			writeErr(w, 500, err)
@@ -179,6 +192,10 @@ func (a *Server) Handler() http.Handler {
 		writeJSON(w, 200, l)
 	})
 	mux.HandleFunc("GET /api/recordings/{id}", func(w http.ResponseWriter, r *http.Request) {
+		page, requested, valid := requestedPage(w, r)
+		if !valid {
+			return
+		}
 		rec, err := a.store.GetRecording(pathID(r))
 		if err != nil {
 			writeErr(w, 404, errors.New("录制不存在"))
@@ -194,16 +211,29 @@ func (a *Server) Handler() http.Handler {
 			writeErr(w, 500, err)
 			return
 		}
+
+		view := map[string]any{"recording": rec}
+		if requested {
+			group := r.URL.Query().Get("group")
+			if group != "" && group != "business" && group != "noise" {
+				writeErr(w, 400, errors.New("group 只能是 business 或 noise"))
+				return
+			}
+			result, reasons := a.requestListPage(reqs, notes, group == "noise", page)
+			view["page"], view["page_size"], view["total"] = result.Page, result.PageSize, result.Total
+			view["noise_reasons"] = reasons
+			reqs = result.Items
+		} else {
+			for i := range reqs {
+				a.markRecordingLogin(&reqs[i])
+				recording.ApplyNote(&reqs[i], notes)
+			}
+		}
 		for i := range reqs {
 			reqs[i].URL = a.vault.Scrub(analysis.MaskURL(reqs[i].URL))
-			if reqs[i].Method != "GET" && reqs[i].Method != "HEAD" {
-				if full, err := a.store.GetRequest(reqs[i].ID); err == nil {
-					reqs[i].IsLogin = analysis.IsLoginRequest(full)
-				}
-			}
-			recording.ApplyNote(&reqs[i], notes)
 		}
-		writeJSON(w, 200, map[string]any{"recording": rec, "requests": reqs})
+		view["requests"] = reqs
+		writeJSON(w, 200, view)
 	})
 	mux.HandleFunc("DELETE /api/recordings/{id}", func(w http.ResponseWriter, r *http.Request) {
 		a.store.DeleteRecording(pathID(r))
@@ -290,9 +320,22 @@ func (a *Server) Handler() http.Handler {
 
 	// tools
 	mux.HandleFunc("GET /api/tools", func(w http.ResponseWriter, r *http.Request) {
+		page, requested, valid := requestedPage(w, r)
+		if !valid {
+			return
+		}
 		l, err := a.store.ListTools()
 		if err != nil {
 			writeErr(w, 500, err)
+			return
+		}
+		if requested {
+			packs, err := a.store.ListPacks()
+			if err != nil {
+				writeErr(w, 500, err)
+				return
+			}
+			writeJSON(w, 200, pageTools(l, packs, page, r.URL.Query()))
 			return
 		}
 		writeJSON(w, 200, l)
@@ -441,7 +484,7 @@ func (a *Server) Handler() http.Handler {
 			writeErr(w, 500, err)
 			return
 		}
-		writeJSON(w, 200, l)
+		writeList(w, r, l)
 	})
 	savePack := func(w http.ResponseWriter, r *http.Request, id int64) {
 		var p store.Pack

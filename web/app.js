@@ -3,6 +3,7 @@ const $ = (s, el = document) => el.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let STATUS = {};
 let ROUTE = '';
+let renderEpoch = 0;
 
 async function api(method, path, body) {
   const opt = { method, headers: {} };
@@ -14,7 +15,12 @@ async function api(method, path, body) {
   return j;
 }
 function toast(msg, ms = 2600) { const t = $('#toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), ms); }
-function openModal(html) { $('#modal-body').innerHTML = html; $('#modal').classList.remove('hidden'); }
+function openModal(html) {
+  const body = $('#modal-body');
+  body.innerHTML = html;
+  $('#modal').classList.remove('hidden');
+  mountPageLists(body);
+}
 function closeModal() { $('#modal').classList.add('hidden'); $('#modal-body').innerHTML = ''; }
 function methodBadge(m) { return `<span class="badge m-${esc(m)}">${esc(m)}</span>`; }
 function shortURL(u) { try { const x = new URL(u); return x.pathname + x.search; } catch { return u; } }
@@ -43,6 +49,128 @@ function applyDefaultScheme(raw) {
 }
 function fmtSize(n) { if (!n) return '-'; if (n < 1024) return n + ' B'; return (n / 1024).toFixed(1) + ' KB'; }
 function pretty(s) { if (!s) return ''; try { return JSON.stringify(JSON.parse(s), null, 2); } catch { return s; } }
+
+const PAGE_SIZES = [25, 50, 100];
+const listPages = new Map();
+const mountedListDraws = new WeakMap();
+
+function listPage(key) {
+  if (!listPages.has(key)) listPages.set(key, { page: 1, pageSize: PAGE_SIZES[0] });
+  return listPages.get(key);
+}
+
+function listURL(path, key, filters = {}) {
+  const state = listPage(key);
+  const query = new URLSearchParams({ ...filters, page: state.page, page_size: state.pageSize });
+  return path + '?' + query;
+}
+
+function sliceList(items, key) {
+  const { page, pageSize } = listPage(key);
+  const last = Math.max(1, Math.ceil(items.length / pageSize));
+  const current = Math.min(page, last);
+  const start = (current - 1) * pageSize;
+  return { items: items.slice(start, start + pageSize), total: items.length, page: current, page_size: pageSize };
+}
+
+function listPager(key, data, label, redraw = () => render(true)) {
+  const state = listPage(key);
+  state.page = data.page;
+  state.pageSize = data.page_size;
+  state.last = Math.max(1, Math.ceil(data.total / data.page_size));
+  state.redraw = redraw;
+  const start = (data.page - 1) * data.page_size + 1;
+  const range = data.total ? `第 ${start}–${Math.min(start + data.page_size - 1, data.total)} 条，共 ${data.total} 条` : '共 0 条';
+  return `<div class="list-pager" data-list-pager="${esc(key)}" role="group" aria-label="${esc(label)}分页">
+    <span class="list-range" aria-live="polite">${range}</span>
+    <div class="list-pager-controls">
+      <label>每页 <select data-page-size aria-label="每页条数">${PAGE_SIZES.map(size => `<option value="${size}" ${size === state.pageSize ? 'selected' : ''}>${size}</option>`).join('')}</select> 条</label>
+      <button type="button" class="sm" data-page-step="-1" ${state.page <= 1 ? 'disabled' : ''}>上一页</button>
+      <label>第 <input type="number" data-page-number aria-label="页码" min="1" max="${state.last}" value="${state.page}" ${state.last === 1 ? 'disabled' : ''}> / ${state.last} 页</label>
+      <button type="button" class="sm" data-page-step="1" ${state.page >= state.last ? 'disabled' : ''}>下一页</button>
+    </div>
+  </div>`;
+}
+
+async function changeListPage(control) {
+  const pager = control.closest('[data-list-pager]');
+  const state = listPages.get(pager?.dataset.listPager);
+  if (!state || state.loading) return;
+  const previous = state.page;
+  const previousSize = state.pageSize;
+  if (control.hasAttribute('data-page-size')) {
+    state.pageSize = Number(control.value);
+    state.page = 1;
+  } else {
+    const number = control.hasAttribute('data-page-number')
+      ? Math.trunc(Number(control.value)) || 1
+      : state.page + Number(control.dataset.pageStep);
+    state.page = Math.max(1, Math.min(number, state.last));
+    if (control.hasAttribute('data-page-number')) control.value = state.page;
+  }
+  if (state.page === previous && state.pageSize === previousSize) return;
+  state.loading = true;
+  pager.setAttribute('aria-busy', 'true');
+  try {
+    await (mountedListDraws.get(pager) || state.redraw)();
+  } catch (e) {
+    state.page = previous;
+    state.pageSize = previousSize;
+    if (control.isConnected && control.hasAttribute('data-page-size')) control.value = previousSize;
+    if (control.isConnected && control.hasAttribute('data-page-number')) control.value = previous;
+    toast('分页加载失败：' + e.message, 5000);
+  } finally {
+    state.loading = false;
+    pager.removeAttribute('aria-busy');
+  }
+}
+
+document.addEventListener('click', event => {
+  const control = event.target.closest('[data-page-step]');
+  if (control) changeListPage(control);
+});
+document.addEventListener('change', event => {
+  if (event.target.matches('[data-page-size],[data-page-number]')) changeListPage(event.target);
+});
+document.addEventListener('keydown', event => {
+  if (event.key === 'Enter' && event.target.matches('[data-page-number]')) {
+    event.preventDefault();
+    event.target.blur();
+  }
+});
+
+// Keep form rows mounted so edits and selections on other pages are still
+// included when the existing form is saved.
+function mountListPaging(list, key, label, matches = () => true) {
+  const anchor = list.matches('tbody') ? list.closest('table') : list;
+  let footer = anchor.nextElementSibling;
+  if (footer?.dataset.listFooter !== key) {
+    footer = document.createElement('div');
+    footer.dataset.listFooter = key;
+    anchor.after(footer);
+  }
+  function draw() {
+    if (!list.isConnected) return;
+    const rows = [...list.children];
+    const page = sliceList(rows.filter(matches), key);
+    const visible = new Set(page.items);
+    for (const row of rows) {
+      row.dataset.listRow = '';
+      row.hidden = !visible.has(row);
+    }
+    footer.innerHTML = listPager(key, page, label);
+    mountedListDraws.set(footer.firstElementChild, draw);
+    footer.hidden = page.total <= PAGE_SIZES[0];
+  }
+  mountedListDraws.set(list, draw);
+  draw();
+}
+
+function mountPageLists(root) {
+  for (const list of root.querySelectorAll('[data-page-list]')) {
+    mountListPaging(list, list.dataset.pageList, list.dataset.label);
+  }
+}
 
 // ---------- status bar ----------
 async function refreshStatus() {
@@ -108,26 +236,43 @@ async function openLogin() {
 }
 
 // ---------- router ----------
-async function render() {
+async function render(keepPageOnError = false) {
+  const epoch = ++renderEpoch;
   const h = location.hash.replace(/^#\/?/, '') || 'recordings';
   ROUTE = h;
   const top = h.split('/')[0];
-  document.querySelectorAll('nav a').forEach(a => a.classList.toggle('active', a.dataset.nav === top));
+  const links = document.querySelectorAll('.console-sidebar a');
+  const activeLink = [...links].find(a => a.dataset.nav === top) || links[0];
+  links.forEach(a => {
+    a.classList.toggle('active', a === activeLink);
+    if (a === activeLink) a.setAttribute('aria-current', 'page');
+    else a.removeAttribute('aria-current');
+  });
+  $('#console-location').textContent = h.startsWith('recordings/')
+    ? '录制 / 录制详情'
+    : activeLink.textContent.trim();
   const app = $('#app');
   try {
-    if (h === 'recordings') await pageRecordings(app);
-    else if (h.startsWith('recordings/')) await pageRecording(app, +h.split('/')[1]);
-    else if (h === 'tools') await pageTools(app);
-    else if (h === 'approvals') await pageApprovals(app);
-    else if (h === 'packs') await pagePacks(app);
-    else if (h === 'settings') await pageSettings(app);
-    else if (h === 'sites') await pageSites(app);
-    else if (h === 'vault') await pageVault(app);
-    else if (h === 'middleware') await pageMiddleware(app);
-    else await pageRecordings(app);
-  } catch (e) { app.innerHTML = `<div class="card notice">加载失败：${esc(e.message)}</div>`; }
+    if (h === 'recordings') await pageRecordings(app, epoch);
+    else if (h.startsWith('recordings/')) await pageRecording(app, +h.split('/')[1], epoch);
+    else if (h === 'tools') await pageTools(app, epoch);
+    else if (h === 'approvals') await pageApprovals(app, epoch);
+    else if (h === 'packs') await pagePacks(app, epoch);
+    else if (h === 'settings') await pageSettings(app, epoch);
+    else if (h === 'sites') await pageSites(app, epoch);
+    else if (h === 'vault') await pageVault(app, epoch);
+    else if (h === 'middleware') await pageMiddleware(app, epoch);
+    else await pageRecordings(app, epoch);
+  } catch (e) {
+    if (keepPageOnError === true) throw e;
+    if (epoch === renderEpoch) app.innerHTML = `<div class="card notice">加载失败：${esc(e.message)}</div>`;
+  }
 }
 window.addEventListener('hashchange', render);
+
+function scrollToInspector(inspector) {
+  if (getComputedStyle(inspector).position !== 'sticky') inspector.scrollIntoView({ block: 'start' });
+}
 
 // ---------- approvals ----------
 const APPROVAL_TITLE = document.title;
@@ -183,8 +328,8 @@ function updateApprovalBanner() {
   const countEl = $('#approval-count');
   if (countEl) countEl.textContent = `有 ${count} 个调用等待审批`;
   document.title = count ? `(${count}) 待审批 · ${APPROVAL_TITLE}` : APPROVAL_TITLE;
-  const navLink = $('nav a[data-nav="approvals"]');
-  if (navLink) navLink.textContent = count ? `审批记录 (${count})` : '审批记录';
+  const navLabel = $('#approval-nav-label');
+  if (navLabel) navLabel.textContent = count ? `审批记录 (${count})` : '审批记录';
   const badge = $('#approval-pending-badge');
   if (badge) {
     badge.hidden = count === 0;
@@ -283,7 +428,7 @@ function buildPendingApprovalCard(item) {
         <div class="approval-explanation-text">${item.explanation ? esc(item.explanation) : '<span class="muted">AI 未提供操作解释说明</span>'}</div>
       </div>
       <div class="approval-section-label">调用参数</div>
-      <div class="approval-params">${params.map((p, i) => `<label for="approval-arg-${id}-${i}"><span class="mono">${esc(p.name)}</span>${p.required ? ' *' : ''} <span class="muted small">${esc(p.type)}</span>
+      <div class="approval-params" data-page-list="approval-params-${id}" data-label="调用参数">${params.map((p, i) => `<label for="approval-arg-${id}-${i}"><span class="mono">${esc(p.name)}</span>${p.required ? ' *' : ''} <span class="muted small">${esc(p.type)}</span>
         ${p.description ? `<span class="muted small approval-param-hint">${esc(p.description)}</span>` : ''}
         ${p.secret ? `<input id="approval-arg-${id}-${i}" class="approval-arg" type="password" autocomplete="new-password" spellcheck="false"><span class="muted small approval-param-hint">保留 ${esc(APPROVAL_SECRET_UNCHANGED)} 沿用原值；输入新值可替换。</span>` : `<textarea id="approval-arg-${id}-${i}" class="approval-arg" rows="2" spellcheck="false"></textarea>${p.default ? `<span class="muted small approval-param-hint">未传入时使用默认值：${esc(p.default)}</span>` : ''}`}</label>`).join('') || '<div class="muted small">这个工具没有业务参数</div>'}</div>
       <details class="approval-preview-details" id="approval-preview-details-${id}">
@@ -320,6 +465,13 @@ function syncPendingApprovalsDOM() {
   const listEl = $('#approval-pending-list');
   if (!listEl) return;
   updateApprovalBanner();
+  const page = sliceList(APPROVALS.pending, 'approval-pending');
+  const pager = $('#approval-pending-pager');
+  const signature = `${page.page}/${page.page_size}/${page.total}`;
+  if (pager.dataset.pageSignature !== signature) {
+    pager.innerHTML = listPager('approval-pending', page, '待审批列表', syncPendingApprovalsDOM);
+    pager.dataset.pageSignature = signature;
+  }
   if (APPROVALS.pending.length === 0) {
     for (const id of [...APPROVALS.sessions.keys()]) cleanupApprovalSession(id);
     listEl.innerHTML = '<div class="empty approval-pending-empty">当前没有待审批的调用</div>';
@@ -327,22 +479,29 @@ function syncPendingApprovalsDOM() {
   }
   listEl.querySelector('.approval-pending-empty')?.remove();
   const activeIDs = new Set(APPROVALS.pending.map(p => Number(p.id)));
+  const visibleIDs = new Set(page.items.map(p => Number(p.id)));
   for (const el of [...listEl.querySelectorAll('.approval-pending-card[data-approval-id]')]) {
     const elId = Number(el.dataset.approvalId);
     if (!activeIDs.has(elId)) {
       cleanupApprovalSession(elId);
       el.remove();
+    } else {
+      el.hidden = !visibleIDs.has(elId);
     }
   }
-  for (const item of APPROVALS.pending) {
+  let next = listEl.firstElementChild;
+  for (const item of page.items) {
     const id = Number(item.id);
     const existingCard = listEl.querySelector(`.approval-pending-card[data-approval-id="${id}"]`);
     if (existingCard && APPROVALS.sessions.has(id)) {
       APPROVALS.sessions.get(id).item.nonce = item.nonce;
+      if (existingCard !== next) listEl.insertBefore(existingCard, next);
+      next = existingCard.nextElementSibling;
       continue;
     }
     const { card, session } = buildPendingApprovalCard(item);
-    listEl.appendChild(card);
+    listEl.insertBefore(card, next);
+    mountPageLists(card);
     updateApprovalControls(session);
     if (!session.previewHash) refreshApprovalPreview(session);
   }
@@ -496,22 +655,29 @@ function renderApprovalHistoryHTML(rows) {
       <td class="approval-wrap">${esc(item.feedback || '—')}</td><td><pre>${esc(JSON.stringify(args, null, 2))}</pre></td>${approvalResultCell(item)}</tr>`;
   }).join('')}</tbody></table></div>`;
 }
-async function refreshApprovalHistory() {
+let approvalHistoryEpoch = 0;
+async function refreshApprovalHistory(showError = false) {
   const container = $('#approval-history-container');
   if (!container) return;
+  const epoch = ++approvalHistoryEpoch;
   try {
-    const rows = await api('POST', '/api/approvals/list', { status: 'all', limit: 1000 });
-    if (ROUTE !== 'approvals') return;
-    const target = $('#approval-history-container');
-    if (target) target.innerHTML = renderApprovalHistoryHTML(rows);
-  } catch { }
+    const page = await api('POST', listURL('/api/approvals/list', 'approval-history'), { status: 'history' });
+    if (container.isConnected && epoch === approvalHistoryEpoch) container.innerHTML = renderApprovalHistoryPage(page);
+  } catch (e) {
+    if (showError) throw e;
+  }
 }
-async function pageApprovals(app) {
-  const [pendingRows, allRows] = await Promise.all([
+function renderApprovalHistoryPage(page) {
+  return renderApprovalHistoryHTML(page.items) +
+    listPager('approval-history', page, '审批记录', () => refreshApprovalHistory(true));
+}
+
+async function pageApprovals(app, epoch) {
+  const [pendingRows, history] = await Promise.all([
     api('POST', '/api/approvals/list', { status: 'pending' }),
-    api('POST', '/api/approvals/list', { status: 'all', limit: 1000 }),
+    api('POST', listURL('/api/approvals/list', 'approval-history'), { status: 'history' }),
   ]);
-  if (ROUTE !== 'approvals') return;
+  if (epoch !== renderEpoch) return;
   APPROVALS.pending = pendingRows;
   for (const id of [...APPROVALS.sessions.keys()]) cleanupApprovalSession(id);
   app.innerHTML = `
@@ -522,6 +688,7 @@ async function pageApprovals(app) {
       </div>
       <p class="muted small">多条待审批调用会同时展示在此列表中。请核对 AI 提交的操作说明与影响分析、调用参数及请求预览；审批完成后会自动转移到下方的「审批记录」中。</p>
       <div id="approval-pending-list" class="approval-pending-list"></div>
+      <div id="approval-pending-pager"></div>
     </div>
     <div class="card" id="approval-history-section">
       <div class="row approval-history-heading">
@@ -529,7 +696,7 @@ async function pageApprovals(app) {
         <button type="button" onclick="refreshApprovalHistory()">刷新</button>
       </div>
       <p class="muted small">最近 1000 条已处理的记录。工具、操作说明、参数和执行结果均来自审批时保存的脱敏快照。</p>
-      <div id="approval-history-container">${renderApprovalHistoryHTML(allRows)}</div>
+      <div id="approval-history-container">${renderApprovalHistoryPage(history)}</div>
     </div>`;
   syncPendingApprovalsDOM();
 }
@@ -574,13 +741,14 @@ refreshApprovals();
 setInterval(refreshApprovals, 1500);
 
 // ---------- recordings ----------
-async function pageRecordings(app) {
-  const list = await api('GET', '/api/recordings');
+async function pageRecordings(app, epoch) {
+  const page = await api('GET', listURL('/api/recordings', 'recordings'));
+  if (epoch !== renderEpoch) return;
   const rec = STATUS.recording;
   const last = localStorage.getItem('a2m_last_url') || '';
   app.innerHTML = `
+  <div class="page-heading"><h2>录制一次业务操作</h2></div>
   <div class="card">
-    <h2>录制一次业务操作</h2>
     ${rec ? `<div class="row"><span class="pill recording"><span class="dot"></span>正在录制「${esc(STATUS.recording_name)}」，已捕获 <span id="live-count">${STATUS.captured}</span> 个请求</span>
         <button class="rec big" onclick="stopRec()">■ 结束录制</button></div>
         <p class="muted small">在弹出的专用浏览器窗口里操作。结束方式任选：点页面右下角「结束录制」、点这里的按钮、命令行执行 <code>a2m stop</code>，或直接关闭浏览器窗口。</p>`
@@ -593,20 +761,31 @@ async function pageRecordings(app) {
   </div>
   <div class="card">
     <h3>录制记录</h3>
+    <div id="recordings-list">${renderRecordingsList(page)}</div>
+  </div>`;
+}
+function renderRecordingsList(page) {
+  const { items: list } = page;
+  return `
     ${list.length === 0 ? '<div class="empty">还没有录制。给它起个名字，点「开始录制」试试。</div>' : `
-    <table><thead><tr><th>名称</th><th>时间</th><th>请求</th><th>状态</th><th></th></tr></thead><tbody>
+    <div class="table-scroll"><table><thead><tr><th>名称</th><th>时间</th><th>请求</th><th>状态</th><th></th></tr></thead><tbody>
     ${list.map(r => `<tr class="click" onclick="location.hash='#/recordings/${r.id}'">
       <td><b>${esc(r.name)}</b><div class="muted small url">${esc(r.start_url || '')}</div></td>
       <td class="small">${esc(r.created_at)}</td>
       <td><b>${r.useful_count}</b> 个业务请求 <span class="muted small">/ 共 ${r.request_count}</span></td>
       <td>${r.status === 'recording' ? '<span class="pill recording"><span class="dot"></span>录制中</span>' : '<span class="muted">已完成</span>'}</td>
       <td style="text-align:right"><button class="danger" onclick="event.stopPropagation();delRec(${r.id})">删除</button></td></tr>`).join('')}
-    </tbody></table>`}
-  </div>`;
+    </tbody></table></div>`}
+    ${listPager('recordings', page, '录制记录', refreshRecordingsList)}`;
+}
+async function refreshRecordingsList() {
+  const container = $('#recordings-list');
+  const page = await api('GET', listURL('/api/recordings', 'recordings'));
+  if (container?.isConnected) container.innerHTML = renderRecordingsList(page);
 }
 async function delRec(id) { if (!confirm('删除这条录制？（已保存的工具不受影响）')) return; await api('DELETE', '/api/recordings/' + id); render(); }
 
-let REC_STATE = { showNoise: false, sel: 0, loginResults: {}, requests: {} };
+let REC_STATE = { id: 0, showNoise: false, sel: 0, pageGroup: '', loginResults: {}, requests: {} };
 const NOTE_CATEGORIES = { query: '查询', write: '写操作', auth: '登录认证', config: '配置枚举', page: '页面', noise: '无关' };
 function requestOverrideHint(q) {
   const override = q.note?.noise_override;
@@ -660,39 +839,64 @@ async function deleteRequestNote(btn, id) {
   try { await api('DELETE', `/api/requests/${id}/note`); await render(); toast('已清除标注，恢复自动分类'); }
   catch (e) { toast('清除失败：' + e.message, 5000); btn.disabled = false; }
 }
-async function pageRecording(app, id) {
-  const d = await api('GET', '/api/recordings/' + id);
-  const reqs = d.requests;
+async function pageRecording(app, id, epoch) {
+  if (REC_STATE.id !== id) {
+    REC_STATE.id = id;
+    REC_STATE.sel = 0;
+    REC_STATE.pageGroup = '';
+    listPage('recording-business').page = 1;
+    listPage('recording-noise').page = 1;
+  }
+  const path = '/api/recordings/' + id;
+  const [d, noisePage] = await Promise.all([
+    api('GET', listURL(path, 'recording-business', { group: 'business' })),
+    REC_STATE.showNoise ? api('GET', listURL(path, 'recording-noise', { group: 'noise' })) : null,
+  ]);
+  if (epoch !== renderEpoch) return;
+  const useful = d.requests;
+  const noise = noisePage?.requests || [];
+  const reqs = [...useful, ...noise];
   REC_STATE.requests = Object.fromEntries(reqs.map(q => [q.id, q]));
   const stoppedLogin = STATUS.last_stop?.recording_id === id ? STATUS.last_stop.login_detection : null;
   const login = REC_STATE.loginResults[id] || (stoppedLogin?.action !== 'none' ? stoppedLogin : null);
-  const useful = reqs.filter(r => !r.noise), noise = reqs.filter(r => r.noise);
-  const reasons = {}; noise.forEach(r => { const reason = requestOverrideHint(r) || r.noise_reason || '无关请求'; reasons[reason] = (reasons[reason] || 0) + 1; });
-  const row = r => `<tr class="click ${REC_STATE.sel === r.id ? 'sel' : ''}" data-id="${r.id}" onclick="selectReq(${r.id})">
+  const reasons = Object.entries(d.noise_reasons || {});
+  const noiseTotal = noisePage?.total ?? reasons.reduce((total, [, count]) => total + count, 0);
+  const row = r => `<tr class="click ${REC_STATE.sel === r.id ? 'sel' : ''}" data-id="${r.id}" onclick="selectReq(${r.id}, true)">
       <td>${methodBadge(r.method)}</td>
       <td>${requestNoteHTML(r)}</td>
-      <td class="request-path"><div class="url mono" title="${esc(r.url)}">${esc(shortURL(r.url))}</div><div class="muted small">${esc(hostOf(r.url))} · ${esc(r.resource_type)}${r.noise && !requestOverrideHint(r) ? ' · ' + esc(r.noise_reason) : ''}${r.is_login ? ' · <span class="badge login-badge">登录请求</span>' : ''}</div></td>
+      <td class="request-path"><button type="button" class="row-title url mono" aria-controls="req-detail" ${REC_STATE.sel === r.id ? 'aria-current="true"' : ''} title="${esc(r.url)}" onclick="event.stopPropagation();selectReq(${r.id}, true)">${esc(shortURL(r.url))}</button><div class="muted small">${esc(hostOf(r.url))} · ${esc(r.resource_type)}${r.noise && !requestOverrideHint(r) ? ' · ' + esc(r.noise_reason) : ''}${r.is_login ? ' · <span class="badge login-badge">登录请求</span>' : ''}</div></td>
       <td class="${r.status >= 200 && r.status < 400 ? 'st-ok' : 'st-bad'}">${r.status || '-'}</td>
       <td class="small muted">${fmtSize(r.resp_size)}</td></tr>`;
   const table = rows => `<table class="request-table"><colgroup><col class="request-method-col"><col class="request-purpose-col"><col><col class="request-status-col"><col class="request-size-col"></colgroup><thead><tr><th>方法</th><th>作用</th><th>接口地址</th><th>状态</th><th>响应大小</th></tr></thead><tbody>${rows.map(row).join('')}</tbody></table>`;
   app.innerHTML = `
-  <div class="row" style="margin-bottom:12px"><a class="btn" href="#/recordings">← 返回</a><h2 style="margin:0">${esc(d.recording.name)}</h2>
-    <span class="muted small">${esc(d.recording.created_at)} · ${d.recording.status === 'recording' ? '录制中…' : '已完成'}</span>
-    <div class="row" style="margin-left:auto"><button onclick="detectRecLogin(this,${id})" ${d.recording.status === 'recording' ? 'disabled' : ''} title="从录制中的企业微信登录流程识别并补充登录配置">加入登录中心</button><button onclick="render()">刷新</button></div></div>
-  ${login ? `<div class="${login.detected && login.action !== 'suggestion' ? 'ok-notice' : 'notice'}" id="recording-login-notice" role="status">${esc(login.message)}${login.site_id ? '。<a href="#/sites">查看登录中心 →</a>' : ''}</div>` : ''}
-  ${d.recording.summary ? `<div class="card recording-summary"><h3>这次操作的作用</h3><p>${esc(d.recording.summary)}</p></div>` : ''}
-  <div class="split recording-split">
-    <div class="card request-lists">
-      <div style="padding:8px 10px" class="row"><b>可能的业务请求（${useful.length}）</b><span class="muted small">点击作用可编辑说明；点击接口查看详情，再「保存为工具」</span></div>
-      ${useful.length ? table(useful) : '<div class="empty">没有识别出业务请求，可以展开下面的无关请求看看。</div>'}
-      <button class="collapse-h" onclick="REC_STATE.showNoise=!REC_STATE.showNoise;render()" aria-expanded="${REC_STATE.showNoise}">${REC_STATE.showNoise ? '▾' : '▸'} 无关请求（${noise.length}）
-        <span class="small">${Object.entries(reasons).map(([k, v]) => esc(k) + ' ' + v).join(' · ')}</span></button>
-      ${REC_STATE.showNoise && noise.length ? table(noise) : ''}
-    </div>
-    <div class="card detail" id="req-detail"><div class="empty">← 选择左侧的请求查看详情</div></div>
+  <div class="workspace-split">
+    <section class="workspace-main" aria-labelledby="recording-title">
+      <div class="page-heading">
+        <div><h2 id="recording-title">${esc(d.recording.name)}</h2><p class="muted small">${esc(d.recording.created_at)} · ${d.recording.status === 'recording' ? '录制中…' : '已完成'}</p></div>
+        <div class="row"><a class="btn" href="#/recordings">← 返回</a><button onclick="detectRecLogin(this,${id})" ${d.recording.status === 'recording' ? 'disabled' : ''} title="从录制中的企业微信登录流程识别并补充登录配置">加入登录中心</button><button onclick="render()">刷新</button></div>
+      </div>
+      ${login ? `<div class="${login.detected && login.action !== 'suggestion' ? 'ok-notice' : 'notice'}" id="recording-login-notice" role="status">${esc(login.message)}${login.site_id ? '。<a href="#/sites">查看登录中心 →</a>' : ''}</div>` : ''}
+      ${d.recording.summary ? `<div class="recording-summary"><h3>这次操作的作用</h3><p>${esc(d.recording.summary)}</p></div>` : ''}
+      <div class="recording-list-heading"><h3>业务请求（${d.total}）</h3><p class="muted small">点击作用可编辑说明，点击接口可查看请求详情。</p></div>
+      ${useful.length ? `<div class="table-scroll">${table(useful)}</div>` : '<div class="empty">没有识别出业务请求，可以展开下面的无关请求看看。</div>'}
+      ${listPager('recording-business', d, '业务请求', () => changeRecordingPage('business'))}
+      <button class="collapse-h" onclick="REC_STATE.showNoise=!REC_STATE.showNoise;render()" aria-expanded="${REC_STATE.showNoise}">${REC_STATE.showNoise ? '▾' : '▸'} 无关请求（${noiseTotal}）
+        <span class="small">${reasons.map(([k, v]) => esc(k) + ' ' + v).join(' · ')}</span></button>
+      ${noisePage ? `${noise.length ? `<div class="table-scroll">${table(noise)}</div>` : '<div class="empty">没有无关请求</div>'}
+        ${listPager('recording-noise', noisePage, '无关请求', () => changeRecordingPage('noise'))}` : ''}
+    </section>
+    <aside class="workspace-inspector" id="req-detail" aria-label="请求详情"><h3>请求详情</h3><div class="empty">选择一条请求查看详情</div></aside>
   </div>`;
-  if (REC_STATE.sel && reqs.some(r => r.id === REC_STATE.sel)) await selectReq(REC_STATE.sel);
-  else if (useful.length) await selectReq(useful[0].id);
+  const first = REC_STATE.pageGroup === 'noise' ? noise[0] : (useful[0] || noise[0]);
+  REC_STATE.pageGroup = '';
+  if (REC_STATE.sel || first) await selectReq(REC_STATE.sel || first.id);
+}
+async function changeRecordingPage(group) {
+  const selected = REC_STATE.sel;
+  REC_STATE.sel = 0;
+  REC_STATE.pageGroup = group;
+  try { await render(true); }
+  catch (e) { REC_STATE.sel = selected; REC_STATE.pageGroup = ''; throw e; }
 }
 async function detectRecLogin(btn, id) {
   btn.disabled = true; btn.textContent = '正在识别…';
@@ -705,10 +909,28 @@ async function detectRecLogin(btn, id) {
   finally { if (btn.isConnected) { btn.disabled = false; btn.textContent = '加入登录中心'; } }
 }
 let CUR_REQ = null;
-async function selectReq(id) {
+async function selectReq(id, reveal = false) {
+  const detail = $('#req-detail');
+  if (!detail) return;
   REC_STATE.sel = id;
-  document.querySelectorAll('tr[data-id]').forEach(tr => tr.classList.toggle('sel', +tr.dataset.id === id));
-  const d = await api('GET', '/api/requests/' + id);
+  document.querySelectorAll('.request-table tr[data-id]').forEach(tr => {
+    const active = +tr.dataset.id === id;
+    tr.classList.toggle('sel', active);
+    const btn = $('button[aria-controls="req-detail"]', tr);
+    if (active) btn.setAttribute('aria-current', 'true');
+    else btn.removeAttribute('aria-current');
+  });
+  detail.innerHTML = '<h3>请求详情</h3><div class="empty" role="status">正在加载请求…</div>';
+  let d;
+  try {
+    d = await api('GET', '/api/requests/' + id);
+  } catch (e) {
+    if (detail.isConnected && REC_STATE.sel === id) {
+      detail.innerHTML = `<h3>请求详情</h3><div class="notice" role="alert">${esc(e.message)}</div>`;
+    }
+    return;
+  }
+  if (!detail.isConnected || REC_STATE.sel !== id) return;
   CUR_REQ = d;
   const q = d.request;
   const ws = q.resource_type === 'WebSocket' || q.method === 'WS';
@@ -720,26 +942,29 @@ async function selectReq(id) {
     }
     return v;
   };
-  const hdrs = h => `<table class="kv">${Object.entries(h || {}).sort().map(([k, v]) => `<tr><td>${esc(k)}</td><td class="mono">${esc(hdrCell(k, v))}</td></tr>`).join('')}</table>`;
-  $('#req-detail').innerHTML = `
-    <div class="row">${methodBadge(q.method)}<b class="${q.status < 400 ? 'st-ok' : 'st-bad'}">${q.status || '-'}</b><span class="muted small">${esc(q.resource_type)} · ${esc(q.ts)}</span>
-      <span style="margin-left:auto" class="row">${ws ? `<button class="pri" onclick="openToolEditorFromReq()">保存为工具</button><button onclick="saveRecordedWS()">保存为 WebSocket 连接</button>` : `<button class="pri" onclick="openToolEditorFromReq()">保存为工具</button>`}</span></div>
-    <div class="mono small" style="margin:8px 0;word-break:break-all">${esc(q.url)}</div>
+  const hdrs = (h, key, label) => `<table class="kv"><tbody data-page-list="${key}" data-label="${label}">${Object.entries(h || {}).sort().map(([k, v]) => `<tr><td>${esc(k)}</td><td class="mono">${esc(hdrCell(k, v))}</td></tr>`).join('')}</tbody></table>`;
+  detail.innerHTML = `
+    <div class="inspector-heading"><h3>请求详情</h3>
+      <div class="row"><button class="pri" onclick="openToolEditorFromReq()">保存为工具</button>${ws ? '<button onclick="saveRecordedWS()">保存为 WebSocket 连接</button>' : ''}</div></div>
+    <div class="row request-endpoint">${methodBadge(q.method)}<span class="mono">${esc(q.url)}</span></div>
+    <div class="row"><b class="${q.status < 400 ? 'st-ok' : 'st-bad'}">${q.status || '-'}</b><span class="muted small">${esc(q.resource_type)} · ${esc(q.ts)}</span></div>
     <section class="request-note-panel" aria-label="接口作用说明"><h3>作用说明</h3>${requestNoteHTML(q, true)}</section>
     ${ws ? `<div class="notice">这是一条 WebSocket 连接。可以把带 SQL 的出站消息保存为「工具」（走 SQL 护栏和审批），也可以保存为中间件「WebSocket 连接」。保存为工具时不会写入登录令牌，调用时从本机已收获的请求头注入。</div>` : ''}
     ${q.is_login ? `<div class="ok-notice login-box">🔑 这看起来是一个<b>登录请求</b>（密码已在页面上隐藏）。保存后，账号密码会加密存进「配置管理」，以后这个网站登录过期时会自动用它重新登录，AI 看不到账号密码。
       <div class="row" style="margin-top:8px"><button class="pri" onclick="saveLoginReq(${q.id})">保存为登录配置</button></div></div>` : ''}
     ${q.noise ? `<div class="notice">${esc(requestOverrideHint(q) || ('已被识别为无关请求：' + q.noise_reason))}${ws ? '' : '（如果它其实有用，也可以保存为工具）'}</div>` : ''}
     <div class="tabs"><button class="on" data-t="body" onclick="reqTab(this)">${ws ? '发出的消息' : '请求体'}</button><button data-t="resp" onclick="reqTab(this)">${ws ? '收到的消息' : '响应'}</button><button data-t="hdr" onclick="reqTab(this)">请求头</button><button data-t="rhdr" onclick="reqTab(this)">响应头</button></div>
-    <div data-p="body">${q.req_body ? `<pre>${ws ? wsRender(q.req_body, '→') : esc(pretty(q.req_body))}</pre>` : '<div class="muted small">无请求体</div>'}</div>
-    <div data-p="resp" hidden><pre>${ws ? wsRender(q.resp_body, '←') : (esc(pretty(q.resp_body)) || '(空)')}</pre></div>
-    <div data-p="hdr" hidden>${hdrs(q.req_headers)}</div>
-    <div data-p="rhdr" hidden>${hdrs(q.resp_headers)}</div>`;
+    <div data-p="body">${q.req_body ? (ws ? wsRender(q.req_body, '→', 'ws-sent', '发出的消息') : `<pre>${esc(pretty(q.req_body))}</pre>`) : '<div class="muted small">无请求体</div>'}</div>
+    <div data-p="resp" hidden>${ws ? wsRender(q.resp_body, '←', 'ws-received', '收到的消息') : `<pre>${esc(pretty(q.resp_body)) || '(空)'}</pre>`}</div>
+    <div data-p="hdr" hidden>${hdrs(q.req_headers, 'request-headers', '请求头')}</div>
+    <div data-p="rhdr" hidden>${hdrs(q.resp_headers, 'response-headers', '响应头')}</div>`;
+  mountPageLists(detail);
+  if (reveal) scrollToInspector(detail);
 }
-function wsRender(body, arrow) {
+function wsRender(body, arrow, key, label) {
   let env;
-  try { env = JSON.parse(body || ''); } catch (e) { return esc(body || ''); }
-  if (!env || env.v !== 1 || !Array.isArray(env.frames)) return esc(pretty(body));
+  try { env = JSON.parse(body || ''); } catch { return `<pre>${esc(body || '')}</pre>`; }
+  if (!env || env.v !== 1 || !Array.isArray(env.frames)) return `<pre>${esc(pretty(body))}</pre>`;
   const lines = [];
   for (const f of env.frames) {
     const kind = f.op === 1 ? 'text' : f.op === 2 ? 'binary' : ('op ' + f.op);
@@ -751,7 +976,8 @@ function wsRender(body, arrow) {
   if (env.state === 'closed') lines.push(arrow + ' closed');
   if (env.state === 'error') lines.push(arrow + ' error' + (env.error ? '\n' + env.error : ''));
   if (env.truncated) lines.push('…[已截断，只保留完整的帧]');
-  return esc(lines.join('\n') || '(空)');
+  if (!lines.length) return '<pre>(空)</pre>';
+  return `<pre class="ws-frame-list" data-page-list="${key}" data-label="${label}">${lines.map(line => `<span>${esc(line)}</span>`).join('')}</pre>`;
 }
 function wsNameFromURL(url) {
   try { return new URL(url).hostname.replace(/[^\p{L}\p{N}_.\-]/gu, '').slice(0, 40); }
@@ -775,7 +1001,7 @@ async function saveRecordedWS() {
   } catch (e) { toast(e.message, 5000); }
 }
 function reqTab(btn) {
-  const box = btn.closest('.card');
+  const box = btn.closest('#req-detail');
   box.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('on', b === btn));
   box.querySelectorAll('[data-p]').forEach(p => p.hidden = p.dataset.p !== btn.dataset.t);
 }
@@ -931,8 +1157,9 @@ function renderToolEnvPreview() {
   }).join('');
   box.innerHTML = `${conflict ? `<div class="notice small" style="margin-top:6px">提示：当前工具已有同名参数 <code>${esc(envParam)}</code>，请修改右侧「环境参数名」（如 <code>target_env</code>）。</div>` : ''}
     ${/^\{\{\s*cfg\./.test(curURL) ? '<div class="notice small" style="margin-top:6px">提示：绑定服务环境时，上方请求地址需保留完整的基准 URL（如 https://... 或 http://...），不要写 {{cfg.*}} 前缀。</div>' : ''}
-    <div class="env-preview-list">${rows}</div>
+    <div class="env-preview-list" data-page-list="tool-env-preview" data-label="环境地址预览">${rows}</div>
     <div class="muted small" style="margin-top:4px">AI 调用时会看到枚举参数 <code>${esc(envParam)}</code>（${svc.env_required ? '必填' : '默认 ' + esc(svc.default_env || (svc.envs[0] && svc.envs[0].key) || '')}），真实 URL 仅在本机映射。</div>`;
+  mountPageLists(box);
 }
 function drawEditor() {
   const t = EDIT.tool;
@@ -941,7 +1168,7 @@ function drawEditor() {
   openModal(`
   <h2>${t.id ? '编辑工具' : '保存为工具'}</h2>
   ${cands ? `<h3>哪些值需要 AI 每次传入？<span class="muted small" style="font-weight:400">（勾选后会变成参数 {{名称}}）</span></h3>
-   ${cands.length ? `<div class="cands">${cands.map((c, i) => c.secret ? secretCand(c, i) : `<label class="chk"><input type="checkbox" ${c.on ? 'checked' : ''} onchange="toggleCand(${i},this.checked)">
+   ${cands.length ? `<div class="cands" data-page-list="tool-candidates" data-label="候选参数">${cands.map((c, i) => c.secret ? secretCand(c, i) : `<label class="chk"><input type="checkbox" ${c.on ? 'checked' : ''} onchange="toggleCand(${i},this.checked)">
      <div><span class="mono">${esc(c.path)}</span> <span class="muted small">${c.loc === 'query' ? '网址参数' : c.loc === 'form' ? '表单' : 'JSON'}</span><br>
      <span class="muted small">示例：${esc(String(c.example).slice(0, 40))}</span>
      ${c.on ? `<br><input class="small" style="padding:2px 6px;width:150px" value="${esc(c.name)}" title="参数名" onchange="candName(${i},this.value);collectEditor();redraft().then(drawEditor)">` : ''}</div></label>`).join('')}</div>`
@@ -977,7 +1204,7 @@ function drawEditor() {
     <label>参数</label><div id="t-params">${paramsTable(t.params || [])}</div>
     <label>配置引用</label><div class="muted small">模板里可以写 <code>{{secret.名称}}</code> / <code>{{cfg.名称}}</code> 引用「配置管理」里的值，调用时在本机替换，AI 看不到。${refsIn(t)}</div>
     <label>登录凭证</label><div class="ok-notice">${(t.cred_headers || []).length ? `已移除 <span class="mono">${esc(t.cred_headers.join(', '))}</span>，不会保存进工具。` : '工具里不保存任何登录凭证。'}调用时会自动从专用浏览器的登录态里取 Cookie（CSRF 类请求头会从同名 Cookie 自动补上）。</div>
-    <label>放进流程包</label><div class="row">${(EDIT.packs || []).map(p => `<label class="chk"><input type="checkbox" class="t-pack" value="${p.id}" ${EDIT.packSel.has(p.id) ? 'checked' : ''}> ${esc(p.name)} ${p.enabled ? '<span class="badge" style="background:#dcfce7;color:#15803d">已开启</span>' : ''}</label>`).join('')}
+    <label>放进流程包</label><div><div class="row" data-page-list="tool-edit-packs" data-label="可选流程包">${(EDIT.packs || []).map(p => `<label class="chk"><input type="checkbox" class="t-pack" value="${p.id}" ${EDIT.packSel.has(p.id) ? 'checked' : ''}> ${esc(p.name)} ${p.enabled ? '<span class="badge" style="background:#dcfce7;color:#15803d">已开启</span>' : ''}</label>`).join('')}</div>
       <input id="t-newpack" placeholder="或新建流程包，如：客服查单" style="width:220px"></div>
     <div class="muted small">可以不选：工具会先保存，之后在「流程包」页用「+ 添加工具」放进去。</div>
   </div>
@@ -992,12 +1219,13 @@ function toolMethodChanged() {
 }
 function paramsTable(ps) {
   if (!ps.length) return '<span class="muted small">无参数（模板里出现的 {{名称}} 会自动成为参数）</span>';
-  return `<table class="kv"><tr><td>名称</td><td>类型</td><td>必填</td><td>说明（给 AI 看）</td><td>示例/默认值</td></tr>${ps.map((p, i) => `<tr data-pi="${i}">
+  return `<table class="kv"><thead><tr><th>名称</th><th>类型</th><th>必填</th><th>说明（给 AI 看）</th><th>示例/默认值</th></tr></thead>
+   <tbody data-page-list="tool-edit-params" data-label="工具参数">${ps.map((p, i) => `<tr data-pi="${i}">
    <td class="mono">${esc(p.name)}</td>
    <td><select class="p-type">${['string','number','integer','boolean'].map(x => `<option ${x === p.type ? 'selected' : ''}>${x}</option>`).join('')}</select></td>
    <td><input type="checkbox" class="p-req" ${p.required ? 'checked' : ''}></td>
    <td><input class="p-desc" style="width:100%" value="${esc(p.description)}"></td>
-   <td><input class="p-def" style="width:110px" value="${esc(p.default || '')}"></td></tr>`).join('')}</table>`;
+   <td><input class="p-def" style="width:110px" value="${esc(p.default || '')}"></td></tr>`).join('')}</tbody></table>`;
 }
 function resultFormatChanged() {
   const sel = $('#t-result-selector');
@@ -1054,72 +1282,19 @@ async function saveTool() {
 const TOOLS_UI = {
   tools: [],
   packs: [],
+  catalog: new Map(),
+  result: null,
+  request: 0,
+  searchTimer: 0,
   dim: (() => { try { return localStorage.getItem('a2m_tools_dim') === 'host' ? 'host' : 'pack'; } catch { return 'pack'; } })(),
   sel: 'ALL',
   query: '',
   filter: 'all',
   sort: (() => { try { const v = localStorage.getItem('a2m_tools_sort'); return ['recent', 'name', 'method'].includes(v) ? v : 'recent'; } catch { return 'recent'; } })(),
   selected: new Set(),
+  detailId: 0,
   composing: false,
 };
-
-function toolIsWrite(t) {
-  const method = String((t && t.method) || '').toUpperCase();
-  let write = ['POST', 'PUT', 'PATCH', 'DELETE', 'WS'].includes(method);
-  if (method === 'FLOW' && t && t.approval === 'always') write = true;
-  if (t && t.config && t.config.sql_guard && t.config.sql_guard.enabled) write = false;
-  const op = String((t && t.config && t.config.op_kind) || '').toLowerCase();
-  if (op === 'read') write = false;
-  else if (op === 'write') write = true;
-  return write;
-}
-
-function toolHostGroup(t) {
-  if (String((t && t.method) || '').toUpperCase() === 'FLOW') {
-    return { key: '__FLOW__', label: '自定义编排 / 脚本', mono: false };
-  }
-  let h = hostOf(t && t.url);
-  if (!h && t && t.url) {
-    const m = String(t.url).match(/^https?:\/\/([^/?#]+)/i);
-    if (m) h = m[1];
-  }
-  if (h) return { key: h, label: h, mono: true };
-  return { key: '__OTHER__', label: '其他地址 / 变量域名', mono: false };
-}
-
-function toolMatchQuery(t, q) {
-  if (!q) return true;
-  const s = q.toLowerCase();
-  const hg = toolHostGroup(t);
-  return (
-    String(t.name || '').toLowerCase().includes(s) ||
-    String(t.title || '').toLowerCase().includes(s) ||
-    String(t.description || '').toLowerCase().includes(s) ||
-    String(t.url || '').toLowerCase().includes(s) ||
-    hg.label.toLowerCase().includes(s) ||
-    (t.packs || []).some(p => String(p).toLowerCase().includes(s)) ||
-    (t.params || []).some(p => String(p.name || '').toLowerCase().includes(s))
-  );
-}
-
-function toolMatchFilter(t, f) {
-  if (f === 'write') return toolIsWrite(t);
-  if (f === 'approval') return t.approval === 'always';
-  if (f === 'flow') return String(t.method || '').toUpperCase() === 'FLOW';
-  return true;
-}
-
-function toolSortCompare(a, b, mode) {
-  if (mode === 'name') return String(a.name || '').localeCompare(String(b.name || ''));
-  if (mode === 'method') {
-    const mc = String(a.method || '').localeCompare(String(b.method || ''));
-    return mc !== 0 ? mc : String(a.name || '').localeCompare(String(b.name || ''));
-  }
-  const ta = String(a.updated_at || a.created_at || '');
-  const tb = String(b.updated_at || b.created_at || '');
-  if (ta !== tb) return tb.localeCompare(ta);
-  return (b.id || 0) - (a.id || 0);
-}
 
 function toolSubtitle(t) {
   if (t.description) return t.description;
@@ -1132,76 +1307,79 @@ function toolSubtitle(t) {
   return t.url || '（暂无用途说明）';
 }
 
-function toolsDirectoryEntries() {
-  const { tools, packs, dim } = TOOLS_UI;
-  if (dim === 'pack') {
-    const countMap = new Map();
-    for (const t of tools) {
-      for (const pn of (t.packs || [])) countMap.set(pn, (countMap.get(pn) || 0) + 1);
-    }
-    return packs.map(p => ({
-      key: p.name,
-      label: p.name,
-      count: countMap.get(p.name) || 0,
-      enabled: !!p.enabled,
-      mono: false,
-    }));
-  }
-  const map = new Map();
-  for (const t of tools) {
-    const g = toolHostGroup(t);
-    const cur = map.get(g.key);
-    if (cur) cur.count++;
-    else map.set(g.key, { key: g.key, label: g.label, count: 1, mono: g.mono });
-  }
-  return [...map.values()].sort((a, b) => {
-    const as = a.key.startsWith('__') ? 1 : 0;
-    const bs = b.key.startsWith('__') ? 1 : 0;
-    if (as !== bs) return as - bs;
-    if (b.count !== a.count) return b.count - a.count;
-    return a.label.localeCompare(b.label);
-  });
+function toolsPageURL() {
+  const { dim, sel, query, filter, sort } = TOOLS_UI;
+  return listURL('/api/tools', 'tools', { dim, group: sel, q: query, filter, sort });
 }
-
-function syncToolsSelectionValid() {
-  const idSet = new Set(TOOLS_UI.tools.map(t => t.id));
-  for (const id of [...TOOLS_UI.selected]) {
-    if (!idSet.has(id)) TOOLS_UI.selected.delete(id);
-  }
-  if (TOOLS_UI.sel !== 'ALL' && TOOLS_UI.sel !== 'UNPACKED') {
-    const entries = toolsDirectoryEntries();
-    if (!entries.some(e => e.key === TOOLS_UI.sel)) TOOLS_UI.sel = 'ALL';
+function acceptToolsPage(result) {
+  TOOLS_UI.result = result;
+  TOOLS_UI.tools = result.items;
+  TOOLS_UI.catalog = new Map(result.catalog.map(t => [t.id, t.name]));
+  TOOLS_UI.sel = result.group;
+  for (const id of TOOLS_UI.selected) {
+    if (!TOOLS_UI.catalog.has(id)) TOOLS_UI.selected.delete(id);
   }
 }
-
-async function pageTools(app) {
-  const [tools, packs] = await Promise.all([api('GET', '/api/tools'), api('GET', '/api/packs')]);
-  TOOLS_UI.tools = tools || [];
+async function refreshToolsPage() {
+  const body = $('#tools-body');
+  if (!body) return;
+  const request = ++TOOLS_UI.request;
+  setToolsPageBusy(true);
+  try {
+    const result = await api('GET', toolsPageURL());
+    if (!body.isConnected || request !== TOOLS_UI.request) return;
+    acceptToolsPage(result);
+    renderToolsBody();
+  } finally {
+    if (request === TOOLS_UI.request && body.isConnected) setToolsPageBusy(false);
+  }
+}
+function setToolsPageBusy(busy) {
+  for (const id of ['tools-body', 'tools-batch', 'tools-detail']) {
+    const element = document.getElementById(id);
+    if (!element) continue;
+    element.inert = busy;
+    element.setAttribute('aria-busy', String(busy));
+  }
+}
+function applyToolFilters(delay = 0) {
+  clearTimeout(TOOLS_UI.searchTimer);
+  TOOLS_UI.request++;
+  listPage('tools').page = 1;
+  const body = $('#tools-body');
+  if (!body) return;
+  setToolsPageBusy(true);
+  const load = () => {
+    if (body.isConnected && ROUTE === 'tools') refreshToolsPage().catch(e => toast('加载工具失败：' + e.message, 5000));
+  };
+  if (delay) TOOLS_UI.searchTimer = setTimeout(load, delay);
+  else load();
+}
+function searchTools(value) {
+  const query = value.trim();
+  if (TOOLS_UI.query === query) return;
+  TOOLS_UI.query = query;
+  applyToolFilters(150);
+}
+async function pageTools(app, epoch) {
+  clearTimeout(TOOLS_UI.searchTimer);
+  const request = ++TOOLS_UI.request;
+  const [result, packs] = await Promise.all([api('GET', toolsPageURL()), api('GET', '/api/packs')]);
+  if (epoch !== renderEpoch || request !== TOOLS_UI.request) return;
+  acceptToolsPage(result);
   TOOLS_UI.packs = packs || [];
-  syncToolsSelectionValid();
 
-  if (TOOLS_UI.tools.length === 0) {
-    app.innerHTML = `<div class="tools-top">
-      <h2>工具 <span class="muted small" style="font-weight:400">共 0 个。工具要放进「已开启」的流程包，AI 才能看到。</span></h2>
-      <div class="row"><button type="button" class="pri" onclick="openCustomToolEditor()">＋ 新建自定义工具</button></div>
-    </div>
-    <div class="card empty">还没有工具。可以去「录制」页抓包生成，或点击右上角「＋ 新建自定义工具」创建脚本或编排工具。</div>`;
-    return;
-  }
-
-  app.innerHTML = `<div class="tools-top">
-    <h2>工具 <span class="muted small" style="font-weight:400">共 ${TOOLS_UI.tools.length} 个。工具要放进「已开启」的流程包，AI 才能看到。</span></h2>
-    <div class="row">
-      <button type="button" class="pri" onclick="openCustomToolEditor()">＋ 新建自定义工具</button>
-    </div>
-  </div>
-  <div class="tools-layout">
-    <aside id="tools-side" class="tools-side" aria-label="工具分类"></aside>
-    <section class="tools-main" aria-label="工具列表">
+  app.innerHTML = `
+  <div class="workspace-split">
+    <section class="workspace-main" aria-labelledby="tools-title">
+      <div class="page-heading">
+        <div><h2 id="tools-title">工具</h2><p class="muted small">共 ${TOOLS_UI.catalog.size} 个。AI 可调用已开启流程包中的工具。</p></div>
+        <button type="button" class="pri" onclick="openCustomToolEditor()">＋ 新建自定义工具</button>
+      </div>
       <div class="tools-toolbar">
         <div class="tools-search-wrap">
           <label for="tools-search" class="visually-hidden">搜索工具</label>
-          <span class="tools-search-ico" aria-hidden="true">🔍</span>
+          <svg class="tools-search-ico" aria-hidden="true"><use href="nav-icons.svg#search"></use></svg>
           <input id="tools-search" type="search" value="${esc(TOOLS_UI.query)}" placeholder="搜索工具名、标题、路径、参数…">
           <kbd class="tools-search-kbd" aria-hidden="true">/</kbd>
         </div>
@@ -1211,6 +1389,14 @@ async function pageTools(app) {
           <button type="button" class="tools-fchip" data-filter="approval" aria-pressed="${TOOLS_UI.filter === 'approval'}">需审批</button>
           <button type="button" class="tools-fchip" data-filter="flow" aria-pressed="${TOOLS_UI.filter === 'flow'}">FLOW 编排</button>
         </div>
+      </div>
+      <div id="tools-side" class="tools-directory">
+        <div class="tools-seg" role="group" aria-label="目录分组维度">
+          <button type="button" data-dim="pack">按流程包</button>
+          <button type="button" data-dim="host">按站点</button>
+        </div>
+        <label for="tools-group" class="visually-hidden">工具分组</label>
+        <select id="tools-group"></select>
         <label for="tools-sort" class="visually-hidden">排序方式</label>
         <select id="tools-sort" class="tools-sort">
           <option value="recent" ${TOOLS_UI.sort === 'recent' ? 'selected' : ''}>最近更新优先</option>
@@ -1221,45 +1407,41 @@ async function pageTools(app) {
       <div id="tools-batch" class="tools-batch" hidden></div>
       <div id="tools-body"></div>
     </section>
+    <aside id="tools-detail" class="workspace-inspector" aria-label="工具详情"></aside>
   </div>`;
 
   const search = $('#tools-search');
   search.addEventListener('compositionstart', () => { TOOLS_UI.composing = true; });
   search.addEventListener('compositionend', () => {
     TOOLS_UI.composing = false;
-    TOOLS_UI.query = search.value.trim();
-    renderToolsBody();
+    searchTools(search.value);
   });
   search.addEventListener('input', () => {
     if (TOOLS_UI.composing) return;
-    TOOLS_UI.query = search.value.trim();
-    renderToolsBody();
+    searchTools(search.value);
   });
   $('#tools-filter-chips').addEventListener('click', e => {
     const btn = e.target.closest('button[data-filter]');
     if (!btn) return;
     TOOLS_UI.filter = btn.dataset.filter;
-    renderToolsBody();
+    applyToolFilters();
   });
   $('#tools-sort').addEventListener('change', e => {
     TOOLS_UI.sort = e.target.value;
     try { localStorage.setItem('a2m_tools_sort', TOOLS_UI.sort); } catch { }
-    renderToolsBody();
+    applyToolFilters();
   });
   $('#tools-side').addEventListener('click', e => {
     const dimBtn = e.target.closest('button[data-dim]');
-    if (dimBtn) {
-      TOOLS_UI.dim = dimBtn.dataset.dim === 'host' ? 'host' : 'pack';
-      TOOLS_UI.sel = 'ALL';
-      try { localStorage.setItem('a2m_tools_dim', TOOLS_UI.dim); } catch { }
-      renderToolsBody();
-      return;
-    }
-    const navBtn = e.target.closest('button[data-nav-key]');
-    if (navBtn) {
-      TOOLS_UI.sel = navBtn.dataset.navKey;
-      renderToolsBody();
-    }
+    if (!dimBtn) return;
+    TOOLS_UI.dim = dimBtn.dataset.dim === 'host' ? 'host' : 'pack';
+    TOOLS_UI.sel = 'ALL';
+    try { localStorage.setItem('a2m_tools_dim', TOOLS_UI.dim); } catch { }
+    applyToolFilters();
+  });
+  $('#tools-group').addEventListener('change', e => {
+    TOOLS_UI.sel = e.target.value;
+    applyToolFilters();
   });
   $('#tools-body').addEventListener('click', e => {
     const packBtn = e.target.closest('button[data-pack-jump]');
@@ -1267,69 +1449,91 @@ async function pageTools(app) {
       TOOLS_UI.dim = 'pack';
       TOOLS_UI.sel = packBtn.dataset.packJump;
       try { localStorage.setItem('a2m_tools_dim', 'pack'); } catch { }
-      renderToolsBody();
+      applyToolFilters();
       return;
     }
     const popBtn = e.target.closest('.tools-more-list button');
     if (popBtn) {
       const pop = popBtn.closest('[popover]');
       if (pop && pop.hidePopover) { try { pop.hidePopover(); } catch { } }
+      return;
+    }
+    const row = e.target.closest('tr[data-tool-detail]');
+    if (row && (e.target.closest('.row-title') || !e.target.closest('button,a,input,label,[popover]'))) {
+      const t = TOOLS_UI.tools.find(item => item.id === +row.dataset.toolDetail);
+      if (!t) return;
+      TOOLS_UI.detailId = t.id;
+      markToolDetailSelection(t.id);
+      renderToolDetail(t);
+      scrollToInspector($('#tools-detail'));
     }
   });
 
   renderToolsBody();
 }
 
-function toolsCurrentVisible() {
-  const { tools, dim, sel, query, filter, sort } = TOOLS_UI;
-  return tools.filter(t => {
-    if (sel === 'UNPACKED' && (t.packs || []).length > 0) return false;
-    if (sel !== 'ALL' && sel !== 'UNPACKED') {
-      if (dim === 'pack' && !(t.packs || []).includes(sel)) return false;
-      if (dim === 'host' && toolHostGroup(t).key !== sel) return false;
-    }
-    return toolMatchQuery(t, query) && toolMatchFilter(t, filter);
-  }).sort((a, b) => toolSortCompare(a, b, sort));
+function markToolDetailSelection(id) {
+  document.querySelectorAll('#tools-body tr[data-tool-detail]').forEach(row => {
+    const active = +row.dataset.toolDetail === id;
+    row.classList.toggle('sel', active);
+    const button = $('.row-title', row);
+    if (active) button.setAttribute('aria-current', 'true');
+    else button.removeAttribute('aria-current');
+  });
+}
+
+function renderToolDetail(t) {
+  const detail = $('#tools-detail');
+  if (!t) {
+    detail.innerHTML = '<h3>工具详情</h3><div class="empty">选择一个工具查看详情</div>';
+    return;
+  }
+  const params = t.params || [];
+  detail.innerHTML = `
+    <div class="inspector-heading"><h3>${esc(t.title || t.name)}</h3>
+      <div class="row"><button type="button" aria-label="测试 ${esc(t.name)}" onclick="testTool(${t.id})">测试</button>
+        <button type="button" class="pri" aria-label="编辑 ${esc(t.name)}" onclick="editTool(${t.id})">编辑</button></div></div>
+    <div class="row request-endpoint">${toolTypeBadge(t)}<span class="mono">${esc(t.url || '')}</span></div>
+    <dl class="inspector-facts">
+      <dt>标识符</dt><dd class="mono">${esc(t.name)}</dd>
+      <dt>所属流程包</dt><dd>${(t.packs || []).map(esc).join('、') || '未加入流程包'}</dd>
+      <dt>审批</dt><dd>${t.approval === 'always' ? '每次审批' : '关闭'}</dd>
+      ${t.config?.env_service ? `<dt>服务环境</dt><dd>${esc(t.config.env_service)}</dd>` : ''}
+      ${t.description ? `<dt>说明</dt><dd>${esc(t.description)}</dd>` : ''}
+    </dl>
+    <section class="inspector-section"><h3>参数</h3>
+      ${params.length ? `<div class="table-scroll"><table class="tool-params"><thead><tr><th>参数名</th><th>说明</th><th>类型</th><th>必填</th></tr></thead>
+        <tbody data-page-list="tool-detail-params" data-label="工具参数">${params.map(p => `<tr><td class="mono">${esc(p.name)}</td><td>${esc(p.description || '—')}</td><td class="mono">${esc(p.type || 'string')}</td><td>${p.required ? '是' : '否'}</td></tr>`).join('')}</tbody></table></div>`
+        : '<p class="muted small">这个工具没有业务参数。</p>'}</section>`;
+  mountPageLists(detail);
+  detail.scrollTop = 0;
 }
 
 function renderToolsBody() {
-  const side = $('#tools-side');
+  const group = $('#tools-group');
   const body = $('#tools-body');
   const batch = $('#tools-batch');
-  if (!side || !body || !batch) return;
+  if (!group || !body || !batch) return;
 
-  const { tools, dim, sel, selected } = TOOLS_UI;
-  const unpackedCount = tools.filter(t => !(t.packs || []).length).length;
-  const entries = toolsDirectoryEntries();
+  const { result, tools: visible, dim, sel, selected, catalog } = TOOLS_UI;
+  const entries = result.groups;
 
-  side.innerHTML = `
-    <div class="tools-seg" role="group" aria-label="目录分组维度">
-      <button type="button" data-dim="pack" aria-pressed="${dim === 'pack'}">按流程包</button>
-      <button type="button" data-dim="host" aria-pressed="${dim === 'host'}">按站点</button>
-    </div>
-    <button type="button" class="tools-nav-item" data-nav-key="ALL" ${sel === 'ALL' ? 'aria-current="true"' : ''}>
-      <span class="tools-nav-name">全部工具</span>
-      <span class="tools-nav-cnt">${tools.length}</span>
-    </button>
-    <button type="button" class="tools-nav-item warn" data-nav-key="UNPACKED" ${sel === 'UNPACKED' ? 'aria-current="true"' : ''}>
-      <span class="tools-nav-name">⚠ 未加入流程包</span>
-      <span class="tools-nav-cnt">${unpackedCount}</span>
-    </button>
-    <div class="tools-side-sep" role="separator"></div>
-    <div class="tools-side-label">${dim === 'pack' ? `流程包目录（${entries.length}）` : `目标站点 / 引擎（${entries.length}）`}</div>
-    ${entries.length === 0 ? '<div class="muted small" style="padding:6px 8px">暂无分组</div>' : entries.map(it => `
-      <button type="button" class="tools-nav-item" data-nav-key="${esc(it.key)}" ${sel === it.key ? 'aria-current="true"' : ''} title="${esc(it.label)}">
-        ${dim === 'pack' ? `<span class="tools-pack-dot ${it.enabled ? '' : 'off'}" aria-hidden="true"></span>` : ''}
-        <span class="tools-nav-name ${it.mono ? 'mono' : ''}" style="${it.mono ? 'font-size:12px' : ''}">${esc(it.label)}</span>
-        <span class="tools-nav-cnt">${it.count}</span>
-      </button>
-    `).join('')}`;
+  group.innerHTML = `
+    <option value="ALL">全部工具（${catalog.size}）</option>
+    <option value="UNPACKED">未加入流程包（${result.unpacked}）</option>
+    ${entries.map(it => `<option value="${esc(it.key)}">${esc(it.label)}（${it.count}）${it.enabled === false ? ' · 已关闭' : ''}</option>`).join('')}`;
+  group.value = sel;
+  document.querySelectorAll('#tools-side button[data-dim]').forEach(btn => {
+    btn.setAttribute('aria-pressed', String(btn.dataset.dim === dim));
+  });
 
   document.querySelectorAll('#tools-filter-chips button[data-filter]').forEach(btn => {
     btn.setAttribute('aria-pressed', String(btn.dataset.filter === TOOLS_UI.filter));
   });
 
-  const visible = toolsCurrentVisible();
+  const detail = visible.find(t => t.id === TOOLS_UI.detailId) || visible[0];
+  if (detail) TOOLS_UI.detailId = detail.id;
+  renderToolDetail(detail);
   const selCount = selected.size;
   const activePack = dim === 'pack' && sel !== 'ALL' && sel !== 'UNPACKED'
     ? TOOLS_UI.packs.find(p => p.name === sel)
@@ -1342,6 +1546,8 @@ function renderToolsBody() {
     batch.hidden = false;
     batch.innerHTML = `
       <span>已选 <b>${selCount}</b> 个工具</span>
+      ${result.total > visible.length && result.matched_ids.some(id => !selected.has(id))
+        ? `<button type="button" class="sm" onclick="selectAllMatchingTools()">选择筛选结果中全部 ${result.total} 个</button>` : ''}
       <button type="button" class="sm pri" onclick="openBatchPackModal()">加入流程包</button>
       ${removableInPack > 0 ? `<button type="button" class="sm" onclick="batchRemoveFromCurrentPack()">从「${esc(activePack.name)}」移除（${removableInPack}）</button>` : ''}
       <button type="button" class="sm" onclick="openBatchApprovalModal()">修改审批</button>
@@ -1354,12 +1560,17 @@ function renderToolsBody() {
 
   const currentEntry = entries.find(e => e.key === sel);
   const currentLabel = sel === 'ALL' ? '全部工具' : (sel === 'UNPACKED' ? '未加入流程包' : (currentEntry ? currentEntry.label : sel));
+  const pager = listPager('tools', result, '工具列表', refreshToolsPage);
 
   if (visible.length === 0) {
+    if (catalog.size === 0) {
+      body.innerHTML = '<div class="empty">还没有工具。可从录制保存工具，或新建自定义工具。</div>' + pager;
+      return;
+    }
     body.innerHTML = `<div class="empty" style="padding:36px 20px">
       <div>当前「${esc(currentLabel)}」下没有匹配的工具</div>
       <div style="margin-top:10px"><button type="button" class="sm" onclick="resetToolsFilters()">清除筛选条件</button></div>
-    </div>`;
+    </div>${pager}`;
     return;
   }
 
@@ -1373,18 +1584,18 @@ function renderToolsBody() {
         <caption id="tools-table-caption" class="visually-hidden">工具列表</caption>
         <thead>
           <tr>
-            <th scope="col" style="width:36px"><input type="checkbox" id="tools-check-all" aria-label="全选当前列表中的工具" ${allChecked ? 'checked' : ''} onchange="toggleAllVisibleTools(this.checked)"></th>
-            <th scope="col" style="width:74px">类型</th>
+            <th scope="col" style="width:36px"><input type="checkbox" id="tools-check-all" aria-label="全选本页工具" ${allChecked ? 'checked' : ''} onchange="toggleAllVisibleTools(this.checked)"></th>
+            <th scope="col" style="width:62px">类型</th>
             <th scope="col">工具与说明</th>
-            <th scope="col" style="width:200px">所属流程包</th>
-            <th scope="col" style="width:130px">状态</th>
-            <th scope="col" style="width:168px;text-align:right">操作</th>
+            <th scope="col" style="width:23%">所属流程包</th>
+            <th scope="col" style="width:86px">状态</th>
+            <th scope="col" style="width:44px"><span class="visually-hidden">操作</span></th>
           </tr>
         </thead>
         <tbody>
           ${visible.map(t => {
             const chk = selected.has(t.id);
-            const isW = toolIsWrite(t);
+            const isW = t.is_write;
             const isApp = t.approval === 'always';
             const sub = toolSubtitle(t);
             const pCnt = (t.params || []).length;
@@ -1393,12 +1604,13 @@ function renderToolsBody() {
               isW ? '<span class="badge tools-st-write">写操作</span>' : '',
               isApp ? '<span class="badge tools-st-approval">需审批</span>' : '',
             ].filter(Boolean).join(' ') || '<span class="muted small">只读</span>';
-            return `<tr class="${chk ? 'checked' : ''}">
+            const active = t.id === TOOLS_UI.detailId;
+            return `<tr data-tool-detail="${t.id}" class="click ${chk ? 'checked' : ''} ${active ? 'sel' : ''}">
               <td><input type="checkbox" aria-label="选择 ${esc(t.name)}" ${chk ? 'checked' : ''} onchange="toggleOneTool(${t.id}, this.checked)"></td>
               <td data-label="类型">${toolTypeBadge(t)}</td>
               <th scope="row" class="tools-main-cell">
                 <div class="tools-title-line">
-                  <span class="tools-title-txt">${esc(hasTitle ? t.title : t.name)}</span>
+                  <button type="button" class="row-title" aria-controls="tools-detail" ${active ? 'aria-current="true"' : ''}>${esc(hasTitle ? t.title : t.name)}</button>
                   ${hasTitle ? `<span class="tools-code mono">${esc(t.name)}</span>` : ''}
                   ${t.config && t.config.env_service ? `<span class="badge tools-st-env" title="已绑定服务环境：${esc(t.config.env_service)}">🌐 ${esc(t.config.env_service)}</span>` : ''}
                   ${pCnt ? `<span class="tools-param-cnt" title="业务参数数量">${pCnt} 参</span>` : ''}
@@ -1415,11 +1627,11 @@ function renderToolsBody() {
               <td data-label="状态">${statusHtml}</td>
               <td>
                 <div class="tools-row-actions">
-                  <button type="button" class="sm pri" aria-label="测试 ${esc(t.name)}" onclick="testTool(${t.id})">▶ 测试</button>
-                  <button type="button" class="sm" aria-label="编辑 ${esc(t.name)}" onclick="editTool(${t.id})">编辑</button>
                   <button type="button" class="sm" popovertarget="tool-more-${t.id}" aria-label="更多操作 ${esc(t.name)}">⋯</button>
                   <div id="tool-more-${t.id}" popover="auto" class="tools-more-pop">
                     <div class="tools-more-list">
+                      <button type="button" onclick="testTool(${t.id})">测试</button>
+                      <button type="button" onclick="editTool(${t.id})">编辑</button>
                       <button type="button" onclick="copyToolName(${JSON.stringify(t.name).replace(/"/g, '&quot;')})">复制工具标识</button>
                       <button type="button" onclick="openBatchPackModal(${t.id})">调整所属流程包</button>
                       <button type="button" onclick="setToolsApproval([${t.id}], '${isApp ? 'off' : 'always'}')">${isApp ? '关闭审批' : '开启审批'}</button>
@@ -1436,9 +1648,10 @@ function renderToolsBody() {
       </table>
     </div>
     <div class="tools-foot" aria-live="polite">
-      <span>当前分类：<b>${esc(currentLabel)}</b> · 显示 ${visible.length} / ${tools.length} 个工具</span>
+      <span>当前分类：<b>${esc(currentLabel)}</b></span>
       <span>按 <code>/</code> 快速聚焦搜索 · 勾选工具可批量归包或改审批</span>
-    </div>`;
+    </div>
+    ${pager}`;
 
   const checkAll = $('#tools-check-all');
   if (checkAll) checkAll.indeterminate = someChecked;
@@ -1449,9 +1662,13 @@ function toggleOneTool(id, on) {
   renderToolsBody();
 }
 function toggleAllVisibleTools(on) {
-  for (const t of toolsCurrentVisible()) {
+  for (const t of TOOLS_UI.tools) {
     if (on) TOOLS_UI.selected.add(t.id); else TOOLS_UI.selected.delete(t.id);
   }
+  renderToolsBody();
+}
+function selectAllMatchingTools() {
+  for (const id of TOOLS_UI.result.matched_ids) TOOLS_UI.selected.add(id);
   renderToolsBody();
 }
 function clearToolsSelection() {
@@ -1464,7 +1681,7 @@ function resetToolsFilters() {
   TOOLS_UI.filter = 'all';
   const s = $('#tools-search');
   if (s) s.value = '';
-  renderToolsBody();
+  applyToolFilters();
 }
 
 async function copyToolName(name) {
@@ -1497,7 +1714,7 @@ function openBatchPackModal(singleId) {
     : `将 ${ids.length} 个工具加入流程包`;
 
   openModal(`<h2>${title}</h2>
-    <div class="pick-list">
+    <div class="pick-list" id="batch-pack-list">
       ${TOOLS_UI.packs.map(p => {
         const checked = isSingle && (p.tool_ids || []).includes(singleId);
         return `<label class="chk"><input type="checkbox" class="bp-pack" value="${p.id}" ${checked ? 'checked' : ''}>
@@ -1513,6 +1730,11 @@ function openBatchPackModal(singleId) {
       <button type="button" onclick="closeModal()">取消</button>
       <button type="button" class="pri" onclick="confirmBatchPackModal(${isSingle ? singleId : 'null'})">确定保存</button>
     </div>`);
+  const list = $('#batch-pack-list');
+  if (list.querySelector('.chk')) {
+    listPage('batch-pack-picker').page = 1;
+    mountListPaging(list, 'batch-pack-picker', '可选流程包');
+  }
 }
 
 async function confirmBatchPackModal(singleId) {
@@ -1619,10 +1841,7 @@ async function setToolsApproval(ids, mode) {
 async function batchDeleteTools() {
   const ids = [...TOOLS_UI.selected];
   if (!ids.length) return;
-  const names = ids.slice(0, 3).map(id => {
-    const t = TOOLS_UI.tools.find(x => x.id === id);
-    return t ? t.name : '#' + id;
-  });
+  const names = ids.slice(0, 3).map(id => TOOLS_UI.catalog.get(id) || '#' + id);
   const preview = names.join('、') + (ids.length > 3 ? ` 等 ${ids.length} 个` : '');
   if (!confirm(`确定删除选中的 ${ids.length} 个工具（${preview}）？此操作不可撤销。`)) return;
   let ok = 0;
@@ -1663,15 +1882,15 @@ async function testTool(id) {
   if (!isFlow && sv && Array.isArray(sv.envs) && sv.envs.length) {
     const envParam = (t.config && t.config.env_param) || 'env';
     const defEnv = sv.env_required ? '' : (sv.default_env || sv.envs[0].key);
-    envHtml = `<label>${esc(envParam)}${sv.env_required ? ' *' : ''} <span class="badge tools-st-env">服务环境</span></label>
+    envHtml = `<div class="form-grid-row"><label>${esc(envParam)}${sv.env_required ? ' *' : ''} <span class="badge tools-st-env">服务环境</span></label>
       <select class="targ" data-n="${esc(envParam)}" data-t="string">
         ${sv.env_required ? '<option value="">-- 请选择环境 --</option>' : ''}
         ${sv.envs.map(e => `<option value="${esc(e.key)}" ${e.key === defEnv ? 'selected' : ''}>${esc(e.key)}${e.label ? '（' + esc(e.label) + '）' : ''} — ${esc(e.base_url)}</option>`).join('')}
-      </select>`;
+      </select></div>`;
   }
-  const paramsHtml = (t.params || []).map(p => `<label>${esc(p.name)}${p.required ? ' *' : ''}</label><input class="targ" data-n="${esc(p.name)}" data-t="${esc(p.type)}" value="${esc(p.test_value || p.default || '')}" placeholder="${esc(p.description)}">`).join('');
+  const paramsHtml = (t.params || []).map(p => `<div class="form-grid-row"><label>${esc(p.name)}${p.required ? ' *' : ''}</label><input class="targ" data-n="${esc(p.name)}" data-t="${esc(p.type)}" value="${esc(p.test_value || p.default || '')}" placeholder="${esc(p.description)}"></div>`).join('');
   openModal(`<h2>测试工具 <span class="mono">${esc(t.name)}</span> ${isFlow ? toolTypeBadge(t) : ''}</h2>
-   <div class="form-grid">${envHtml}${paramsHtml || (envHtml ? '' : '<div class="full muted">这个工具没有参数</div>')}</div>
+   <div class="form-grid" data-page-list="tool-test-args" data-label="测试参数">${envHtml}${paramsHtml || (envHtml ? '' : '<div class="full muted">这个工具没有参数</div>')}</div>
    <div class="row" style="margin-top:14px"><button type="button" class="pri" onclick="runTool(${id})">▶ 运行</button><span class="muted small">${isFlow ? '将按节点编排顺序执行自定义脚本与子工具（留空将尝试使用参数默认值）' : '会用专用浏览器里的登录态发出真实请求'}</span></div>
    <div id="run-out" style="margin-top:12px"></div>`);
 }
@@ -1682,7 +1901,9 @@ async function runTool(id) {
   try {
     const r = await api('POST', `/api/tools/${id}/run`, { args });
     if (r && ('steps_trace' in r || 'final_output' in r)) {
-      $('#run-out').innerHTML = renderFlowRunResult(r);
+      const out = $('#run-out');
+      out.innerHTML = renderFlowRunResult(r);
+      mountPageLists(out);
       return;
     }
     $('#run-out').innerHTML = `<div class="row"><b class="${r.status && r.status < 400 ? 'st-ok' : 'st-bad'}">HTTP ${r.status || '失败'}</b><span class="muted small">${r.duration_ms} ms · 登录态来源：${esc(r.cred_source)} · 带上的 Cookie：${(r.cookie_names || []).map(esc).join(', ') || '无'}</span></div>
@@ -1694,47 +1915,101 @@ async function runTool(id) {
 }
 
 // ---------- packs ----------
-async function pagePacks(app) {
-  const [packs, tools, mwr] = await Promise.all([api('GET', '/api/packs'), api('GET', '/api/tools'), api('GET', '/api/middleware')]);
+let PACK_SELECTED_ID = 0;
+
+async function pagePacks(app, epoch) {
+  const [page, tools, mwr] = await Promise.all([api('GET', listURL('/api/packs', 'packs')), api('GET', '/api/tools'), api('GET', '/api/middleware')]);
+  await refreshStatus();
+  if (epoch !== renderEpoch) return;
+  const { items: packs } = page;
   const mws = mwr.items; MW = mwr;
   PACKDATA = { packs, tools, mws };
   const toolById = Object.fromEntries(tools.map(t => [t.id, t])), mwById = Object.fromEntries(mws.map(m => [m.id, m]));
-  await refreshStatus();
-  const on = packs.filter(p => p.enabled);
   const tiered = STATUS.mcp_mode !== 'flat';
+  PACK_SELECTED_ID = (packs.find(p => p.id === PACK_SELECTED_ID) || packs[0])?.id || 0;
   app.innerHTML = `
-  <div class="card mode-card"><h3 style="margin-top:0">AI 获取工具的方式（MCP 暴露模式）</h3>
+  <div class="workspace-split">
+    <section class="workspace-main" aria-labelledby="packs-title">
+      <div class="page-heading"><h2 id="packs-title">流程包</h2><button type="button" class="pri" onclick="openPackCreator()">＋ 新建流程包</button></div>
+  <div class="card mode-card"><h3>MCP 暴露模式</h3>
     <div class="mode-opts">
       <label class="mode-opt ${tiered ? 'sel' : ''}"><input type="radio" name="mcpmode" ${tiered ? 'checked' : ''} onchange="setMode('tiered')">
-        <div><b>阶梯模式</b> <span class="badge" style="background:#e0e7ff;color:#3730a3">推荐</span><br><span class="muted small">AI 连上后只看到 4 个入口工具：先 <code>list_packs</code> 看有哪些流程包和适用场景，再按任务 <code>load_pack</code> 加载需要的包，用完 <code>unload_pack</code>。上下文最小，不相关的工具不会塞给 AI。</span></div></label>
+        <div><b>阶梯模式</b><br><span class="muted small">AI 按需加载流程包。</span></div></label>
       <label class="mode-opt ${!tiered ? 'sel' : ''}"><input type="radio" name="mcpmode" ${!tiered ? 'checked' : ''} onchange="setMode('flat')">
-        <div><b>平铺模式</b><br><span class="muted small">AI 一连上就看到所有已开启流程包里的全部工具（0.3.0 及以前的方式）。适合工具很少，或者客户端不支持动态刷新工具列表的情况。</span></div></label>
+        <div><b>平铺模式</b><br><span class="muted small">AI 直接看到已开启流程包的工具。</span></div></label>
     </div></div>
-  <div class="expose">${tiered
-    ? `阶梯模式：AI 先看到 <b>4</b> 个入口工具，可按需加载 ${on.length} 个已开启的流程包${on.length ? '：' + on.map(p => '「' + esc(p.name) + '」').join('') : ''}（共 ${STATUS.exposed_tools} 个工具${STATUS.exposed_middleware ? `，含 ${STATUS.exposed_middleware} 个中间件的通用工具` : ''}）。
-    <div class="muted small">关闭的流程包 AI 看不到、也加载不了。请给每个流程包写好「说明」和「适用场景」，AI 会据此判断该加载哪个包。「使用说明」会在加载之后交给 AI，用来说明工具顺序。开关变化会实时通知已连接的 AI 客户端。</div>`
-    : `平铺模式：AI 当前能看到 <b>${STATUS.exposed_tools}</b> 个工具${STATUS.exposed_middleware ? `（含 ${STATUS.exposed_middleware} 个中间件的通用工具）` : ''}，来自 ${on.length} 个已开启的流程包${on.length ? '：' + on.map(p => '「' + esc(p.name) + '」').join('') : ''}。
-    <div class="muted small">只开当前工作要用的流程包，AI 的上下文更干净、更不容易用错工具。切换后在 AI 客户端里重新连接 / 刷新 MCP 即可生效。</div>`}</div>
-  <div class="card"><h3>新建流程包</h3><div class="row"><input id="p-name" placeholder="流程包名称，如：客服查单"><input id="p-desc" class="grow" placeholder="说明（可选）"></div>
-    <div class="row" style="margin-top:8px"><input id="p-scen" class="grow" placeholder="适用场景（可选，给 AI 看的），如：查询订单状态、处理客户退款、记录工时"><button class="pri" onclick="createPack()">新建</button></div></div>
-  ${packs.length === 0 ? '<div class="card empty">还没有流程包。流程包 = 一组一起开、一起关的工具，比如「财务开票」「客服查单」。</div>' :
-  packs.map(p => `<div class="pack ${p.enabled ? 'on' : ''}">
-    <div class="row"><label class="switch"><input type="checkbox" ${p.enabled ? 'checked' : ''} onchange="togglePack(${p.id},this.checked)"><span></span></label>
-      <div class="grow"><b style="font-size:15px">${esc(p.name)}</b> <span class="muted small">${p.enabled ? '已开启' : '已关闭'} · ${p.tool_ids.length} 个工具 · ${(p.middleware_ids || []).length} 个中间件</span></div>
-      <button class="danger" onclick="delPack(${p.id})">删除</button></div>
-    <div class="pack-meta"><label class="small muted">说明</label><input value="${esc(p.description)}" placeholder="这个流程包是做什么的" onchange="packField(${p.id},'description',this.value)">
-      <label class="small muted">适用场景</label><input value="${esc(p.scenarios || '')}" placeholder="AI 遇到哪些任务时该加载它，如：记工时、查我的任务、提交日报" onchange="packField(${p.id},'scenarios',this.value)"></div>
-    <div class="pack-guide"><label class="small muted">使用说明</label><textarea class="mono" placeholder="可选。加载后 AI 会先看这段。写清先调哪个工具、上一步的哪个结果填下一步。不要写密码、Cookie 或密钥。" onchange="packField(${p.id},'guide',this.value)">${esc(p.guide || '')}</textarea>
+  <details class="section-help">
+    <summary>已开启 ${STATUS.enabled_packs} 个流程包 · ${STATUS.exposed_tools} 个可用工具${STATUS.exposed_middleware ? `（含 ${STATUS.exposed_middleware} 个中间件的通用工具）` : ''}</summary>
+    <p>${tiered
+      ? 'AI 先用 <code>list_packs</code> 查看流程包及其适用场景，再用 <code>load_pack</code> 加载需要的包，用完可调用 <code>unload_pack</code>。'
+      : 'AI 连接后直接看到全部已开启的工具，适合工具较少或客户端无法动态刷新工具的场景。'}</p>
+    <p>「说明」和「适用场景」帮助 AI 选择流程包。「使用说明」描述调用顺序。开关变更会通知已连接的 AI 客户端。</p>
+  </details>
+  ${packs.length ? `<div class="table-scroll"><table class="pack-list"><thead><tr><th>名称</th><th>成员</th><th>状态</th></tr></thead><tbody>
+    ${packs.map(p => `<tr class="click ${p.id === PACK_SELECTED_ID ? 'sel' : ''}" onclick="selectPackDetail(${p.id})">
+      <th scope="row"><button type="button" class="row-title" data-pack-choice="${p.id}" aria-controls="pack-${p.id}" ${p.id === PACK_SELECTED_ID ? 'aria-current="true"' : ''}>${esc(p.name)}</button></th>
+      <td>${p.tool_ids.length} 个工具 · ${(p.middleware_ids || []).length} 个中间件</td>
+      <td><span class="badge ${p.enabled ? 'enabled-badge' : ''}">${p.enabled ? '已开启' : '已关闭'}</span></td>
+    </tr>`).join('')}</tbody></table></div>` : '<div class="empty">还没有流程包。创建流程包后，可以把一起使用的工具和中间件加入同一个包。</div>'}
+    ${listPager('packs', page, '流程包列表')}
+    </section>
+    <aside id="pack-detail" class="workspace-inspector" aria-label="流程包详情">
+  ${packs.length ? packs.map(p => `<div class="pack" id="pack-${p.id}" ${p.id === PACK_SELECTED_ID ? '' : 'hidden'}>
+    <div class="inspector-heading"><h3><b>${esc(p.name)}</b></h3>
+      <div class="row"><label class="switch"><input type="checkbox" aria-label="启用 ${esc(p.name)}" ${p.enabled ? 'checked' : ''} onchange="togglePack(${p.id},this.checked)"><span></span></label>
+      <button type="button" class="sm danger" onclick="delPack(${p.id})">删除</button></div></div>
+    <div class="pack-meta"><label class="small muted" for="pack-desc-${p.id}">说明</label><input id="pack-desc-${p.id}" value="${esc(p.description)}" placeholder="这个流程包是做什么的" onchange="packField(${p.id},'description',this.value)">
+      <label class="small muted" for="pack-scenarios-${p.id}">适用场景</label><input id="pack-scenarios-${p.id}" value="${esc(p.scenarios || '')}" placeholder="AI 遇到哪些任务时该加载它" onchange="packField(${p.id},'scenarios',this.value)"></div>
+    <div class="pack-guide"><label class="small muted" for="pack-guide-${p.id}">使用说明</label><textarea id="pack-guide-${p.id}" class="mono" placeholder="写清工具的调用顺序和参数来源。不要写密码、Cookie 或密钥。" onchange="packField(${p.id},'guide',this.value)">${esc(p.guide || '')}</textarea>
       <div class="muted small">最多 8KB。阶梯模式在 load_pack 的返回里给出。平铺模式写在连接说明里，改完需要重新连接。</div></div>
-    <div class="sec-head"><span class="muted small">工具（${p.tool_ids.length}）</span><button class="sm add-btn" data-add="tools" onclick="openPackPicker(${p.id},'tools')">+ 添加工具</button></div>
-    <div class="chips">${p.tool_ids.map(id => toolById[id]).filter(Boolean).map(t => `<div class="chip" data-tool="${esc(t.name)}"><div class="chip-txt"><span class="mono">${esc(t.name)}</span><span class="muted small">${esc(t.title || t.description || '')}</span></div><button class="chip-x" title="从流程包移除（工具本身不会删除）" onclick="removeFromPack(${p.id},'tools',${t.id})">×</button></div>`).join('') || '<div class="muted small chips-empty">还没有工具，点「+ 添加工具」把需要的工具加进来。</div>'}</div>
-    <div class="sec-head" style="margin-top:12px"><span class="muted small">中间件（${(p.middleware_ids || []).length}）· 加入后 AI 可以按权限操作它们，见「中间件」页</span><button class="sm add-btn" data-add="middleware" onclick="openPackPicker(${p.id},'middleware')">+ 添加中间件</button></div>
-    <div class="chips">${(p.middleware_ids || []).map(id => mwById[id]).filter(Boolean).map(m => `<div class="chip" data-mw="${esc(m.name)}"><div class="chip-txt"><span><span class="mw-type t-${esc(m.type)}">${esc(m.kind_label)}</span> <b>${esc(m.name)}</b></span><span class="muted small">${esc(permText(m))}</span></div><button class="chip-x" title="从流程包移除（中间件本身不会删除）" onclick="removeFromPack(${p.id},'middleware',${m.id})">×</button></div>`).join('') || '<div class="muted small chips-empty">还没有中间件。需要查库、读缓存、收发消息时点「+ 添加中间件」。</div>'}</div>
-  </div>`).join('')}`;
+    <div class="sec-head inspector-section"><h3>工具（${p.tool_ids.length}）</h3><button class="sm add-btn" data-add="tools" onclick="openPackPicker(${p.id},'tools')">+ 添加工具</button></div>
+    <div class="chips" data-pack-members="pack-tools-${p.id}" data-label="成员工具">${p.tool_ids.map(id => toolById[id]).filter(Boolean).map(t => `<div class="chip" data-tool="${esc(t.name)}"><div class="chip-txt"><span class="mono">${esc(t.name)}</span><span class="muted small">${esc(t.title || t.description || '')}</span></div><button class="chip-x" title="从流程包移除（工具本身不会删除）" onclick="removeFromPack(${p.id},'tools',${t.id})">×</button></div>`).join('') || '<div class="muted small chips-empty">还没有工具，点「+ 添加工具」把需要的工具加进来。</div>'}</div>
+    <div class="sec-head inspector-section"><h3>中间件（${(p.middleware_ids || []).length}）</h3><button class="sm add-btn" data-add="middleware" onclick="openPackPicker(${p.id},'middleware')">+ 添加中间件</button></div>
+    <div class="chips" data-pack-members="pack-middleware-${p.id}" data-label="成员中间件">${(p.middleware_ids || []).map(id => mwById[id]).filter(Boolean).map(m => `<div class="chip" data-mw="${esc(m.name)}"><div class="chip-txt"><span><span class="mw-type t-${esc(m.type)}">${esc(m.kind_label)}</span> <b>${esc(m.name)}</b></span><span class="muted small">${esc(permText(m))}</span></div><button class="chip-x" title="从流程包移除（中间件本身不会删除）" onclick="removeFromPack(${p.id},'middleware',${m.id})">×</button></div>`).join('') || '<div class="muted small chips-empty">还没有中间件。需要查库、读缓存、收发消息时点「+ 添加中间件」。</div>'}</div>
+  </div>`).join('') : '<h3>流程包详情</h3><div class="empty">选择一个流程包查看详情</div>'}
+    </aside>
+  </div>`;
+  for (const list of app.querySelectorAll('[data-pack-members]:has(.chip)')) {
+    mountListPaging(list, list.dataset.packMembers, list.dataset.label, row => row.matches('.chip'));
+  }
 }
-async function createPack() {
+function selectPackDetail(id) {
+  PACK_SELECTED_ID = id;
+  document.querySelectorAll('.pack-list [data-pack-choice]').forEach(button => {
+    const active = +button.dataset.packChoice === id;
+    button.closest('tr').classList.toggle('sel', active);
+    if (active) button.setAttribute('aria-current', 'true');
+    else button.removeAttribute('aria-current');
+  });
+  const detail = $('#pack-detail');
+  detail.querySelectorAll('.pack').forEach(panel => panel.hidden = panel.id !== 'pack-' + id);
+  detail.scrollTop = 0;
+  scrollToInspector(detail);
+}
+function openPackCreator() {
+  openModal(`<h2>新建流程包</h2>
+    <form onsubmit="event.preventDefault();createPack(event.submitter)">
+      <div class="form-grid">
+        <label for="p-name">名称</label><input id="p-name" required placeholder="例如：客服查单">
+        <label for="p-desc">说明</label><input id="p-desc" placeholder="可选">
+        <label for="p-scen">适用场景</label><input id="p-scen" placeholder="例如：查询订单状态">
+      </div>
+      <div class="row form-actions"><button type="button" onclick="closeModal()">取消</button><button type="submit" class="pri">新建</button></div>
+    </form>`);
+  $('#p-name').focus();
+}
+async function createPack(button) {
   const name = $('#p-name').value.trim(); if (!name) { toast('请输入流程包名称'); return; }
-  try { await api('POST', '/api/packs', { name, description: $('#p-desc').value.trim(), scenarios: $('#p-scen').value.trim(), enabled: true, tool_ids: [] }); render(); } catch (e) { toast(e.message); }
+  button.disabled = true;
+  try {
+    const p = await api('POST', '/api/packs', { name, description: $('#p-desc').value.trim(), scenarios: $('#p-scen').value.trim(), enabled: true, tool_ids: [] });
+    PACK_SELECTED_ID = p.id;
+    const page = listPage('packs');
+    page.page = page.last + 1;
+    closeModal();
+    render();
+  } catch (e) { toast(e.message); }
+  finally { button.disabled = false; }
 }
 async function setRecAnalysis(on) {
   try {
@@ -1769,17 +2044,25 @@ function openPackPicker(pid, kind) {
   openModal(`<button class="modal-close" onclick="closeModal()">×</button>
     <h2 style="margin-top:0">添加${what}到「${esc(p.name)}」</h2>
     ${items.length ? `<div class="row"><input id="pick-q" class="grow" placeholder="搜索${what}名称或说明" oninput="filterPick()"><label class="small" style="white-space:nowrap"><input type="checkbox" id="pick-all" onchange="pickAll(this.checked)"> 全选</label></div>
-    <div class="pick-list">${items.map(row).join('')}</div>
+    <div class="pick-list" id="pack-pick-list">${items.map(row).join('')}</div>
     <div class="muted small" id="pick-none" style="display:none;padding:12px 0">没有匹配的${what}</div>`
     : `<div class="empty">${total ? `所有${what}都已经在这个流程包里了。` : (isTools ? '还没有工具，请先录制并保存为工具。' : '还没有中间件，可在「中间件」页添加。')}</div>`}
     <div class="row" style="justify-content:flex-end;margin-top:16px"><span class="muted small grow" id="pick-count">已选 0 个</span><button onclick="closeModal()">取消</button><button class="pri" id="pick-ok" ${items.length ? '' : 'disabled'} onclick="confirmPick(${pid},'${kind}')">确定</button></div>`);
   document.querySelectorAll('#modal-body .pick').forEach(c => c.addEventListener('change', pickCount));
+  const list = $('#pack-pick-list');
+  if (list) {
+    listPage('pack-picker').page = 1;
+    mountListPaging(list, 'pack-picker', '可添加' + what, row => row.style.display !== 'none');
+  }
   const q = $('#pick-q'); if (q) q.focus();
 }
 function pickCount() { $('#pick-count').textContent = `已选 ${document.querySelectorAll('#modal-body .pick:checked').length} 个`; }
 function filterPick() {
   const q = $('#pick-q').value.trim().toLowerCase(); let n = 0;
   document.querySelectorAll('#modal-body .pick-row').forEach(r => { const on = !q || r.dataset.q.includes(q); r.style.display = on ? '' : 'none'; if (on) n++; });
+  const page = listPage('pack-picker');
+  page.page = 1;
+  mountedListDraws.get($('#pack-pick-list'))?.();
   $('#pick-none').style.display = n ? 'none' : '';
 }
 function pickAll(on) { document.querySelectorAll('#modal-body .pick-row').forEach(r => { if (r.style.display !== 'none') r.querySelector('.pick').checked = on; }); pickCount(); }
@@ -1871,10 +2154,11 @@ function renderCopyableConfig(title, id, content, label) {
 }
 
 // ---------- settings ----------
-async function pageSettings(app) {
+async function pageSettings(app, epoch) {
   await refreshStatus();
   const creds = await api('GET', '/api/credentials');
   const settings = await api('GET', '/api/settings');
+  if (epoch !== renderEpoch) return;
   const recOn = !!settings.rec_analysis;
   const s = STATUS;
   const exe = s.exe_path || 'a2m';
@@ -1884,7 +2168,8 @@ async function pageSettings(app) {
   const cfgCodex = `[mcp_servers.action2mcp]\ncommand = ${JSON.stringify(exe)}\nargs = ["mcp"]`;
   const cfgClaudeCode = `claude mcp add --transport http action2mcp ${mcpURL}`;
   app.innerHTML = `
-  <div class="card"><h2>接入 AI</h2>
+  <div class="page-heading"><h2>接入 AI / 设置</h2></div>
+  <div class="card">
     <p>MCP 地址（Streamable HTTP）：<code>${esc(mcpURL)}</code>　·　只支持命令行方式的客户端，用 <code>${esc(exe)} mcp</code>（stdio）。</p>
     ${renderCopyableConfig('Cursor（~/.cursor/mcp.json）', 'cfg-cursor', cfgCursor, 'Cursor 配置')}
     ${renderCopyableConfig('Claude Desktop（claude_desktop_config.json）', 'cfg-claude', cfgClaude, 'Claude Desktop 配置')}
@@ -1913,7 +2198,8 @@ async function pageSettings(app) {
     <label class="btn">⬆ 导入 .a2m<input type="file" accept=".a2m,.json" style="display:none" onchange="importFile(this)"></label></div></div>
   <div class="card"><h2>登录态</h2>
     <p class="muted">登录态只保存在本机的 <code>${esc(s.data_dir)}</code> 里（专用浏览器配置 + 本地快照），不会进入工具和导出文件。</p>
-    <p>已保存登录态的网站：${Object.keys(creds.domains).length ? Object.entries(creds.domains).map(([d, n]) => `<code>${esc(d)}</code>`).join(' ') : '<span class="muted">暂无</span>'}</p>
+    <p>已保存登录态的网站</p>
+    ${Object.keys(creds.domains).length ? `<div id="credential-domains" class="row credential-domains">${Object.keys(creds.domains).sort().map(d => `<code>${esc(d)}</code>`).join(' ')}</div>` : '<p class="muted">暂无</p>'}
     <div class="row"><button onclick="openLogin()">打开浏览器登录</button><button class="danger" onclick="clearCreds()">清除本地登录态快照</button></div></div>
   <div class="card small muted row" style="justify-content:space-between;flex-wrap:wrap;gap:8px">
     <span>Action2MCP ${esc(s.version)} · 进程 ${s.pid} · 数据目录 ${esc(s.data_dir)}${s.update?.checked_at ? ` · 上次检查更新 ${esc(s.update.checked_at)}` : ''}${s.update?.source_label ? `（${esc(s.update.source_label)}）` : ''}</span>
@@ -1928,6 +2214,8 @@ async function pageSettings(app) {
       <button type="button" class="sm danger" onclick="quitServer(this)">停止服务</button>
     </span>
   </div>`;
+  const domains = $('#credential-domains');
+  if (domains) mountListPaging(domains, 'credential-domains', '登录态网站');
 }
 
 function openUpdateModal() {
@@ -2086,14 +2374,20 @@ refreshStatus().then(render);
 const METHOD_NAMES = { wecom_sso: '企业微信 / 单点登录', form: '账号密码', manual: '手动登录' };
 const STATUS_NAMES = { valid: ['有效', 'st-ok'], invalid: ['已失效', 'st-bad'], unknown: ['未知', 'muted'] };
 let SITES = [];
-async function pageSites(app) {
-  SITES = await api('GET', '/api/sites');
+async function pageSites(app, epoch) {
+  const page = await api('GET', listURL('/api/sites', 'sites'));
+  if (epoch !== renderEpoch) return;
+  SITES = page.items;
   app.innerHTML = `
-  <div class="card"><h2>登录中心</h2>
+  <div class="page-heading">
+    <h2>登录中心</h2>
+    <div class="row"><button type="button" class="pri" onclick="editSite(0)">＋ 添加网站</button><button type="button" onclick="render()">刷新</button></div>
+  </div>
+  <div class="card">
     <p class="muted small">AI 调用工具时，如果目标网站返回“未登录”（401/403、被跳转到登录页、返回登录页面或“请先登录”提示），Action2MCP 会按这里的配置在后台自动重新登录，然后重试一次。
     支持企业微信的网站用<b>企业微信 / 单点登录</b>；不支持的网站用<b>账号密码</b>（账号密码保存在「配置管理」里，AI 看不到）。保存工具时会自动为新网站创建一条配置；点「打开浏览器登录」会先自动验证登录及重登配置，仅在失效或未配置时打开浏览器录入并更新账号密码或单点登录配置。</p>
     ${SITES.length === 0 ? '<div class="empty">还没有网站。保存第一个工具后会自动出现在这里。</div>' : `
-    <table><thead><tr><th>网站</th><th>登录方式</th><th>状态</th><th>上次登录</th><th></th></tr></thead><tbody>
+    <div class="table-scroll"><table><thead><tr><th>网站</th><th>登录方式</th><th>状态</th><th>上次登录</th><th></th></tr></thead><tbody>
     ${SITES.map(s => { const st = STATUS_NAMES[s.status] || STATUS_NAMES.unknown; return `<tr>
       <td><b>${esc(s.name || hostOf(s.origin))}</b><div class="muted small mono">${esc(s.origin)}</div>
         <div class="muted small">${s.tools.length ? '工具：' + s.tools.map(esc).join('、') : '暂无工具'}</div></td>
@@ -2105,8 +2399,8 @@ async function pageSites(app) {
       <td class="small">${esc(s.last_login_at || '-')}<div class="muted small">自动登录 ${s.login_count} 次</div></td>
       <td style="text-align:right;white-space:nowrap">${s.pending ? `<button onclick="siteCancel(${s.id}, this)">${s.status === 'valid' ? '关闭窗口' : '取消'}</button> ` : ''}<button onclick="siteRelogin(${s.id}, this)">测试重新登录</button> <button onclick="siteOpen(${s.id}, this)">打开浏览器登录</button>
         <button onclick="editSite(${s.id})">编辑</button> <button class="danger" onclick="delSite(${s.id})">删除</button></td></tr>`; }).join('')}
-    </tbody></table>`}
-    <div class="row" style="margin-top:12px"><button onclick="editSite(0)">＋ 添加网站</button><button onclick="render()">刷新</button></div>
+    </tbody></table></div>`}
+    ${listPager('sites', page, '网站列表')}
   </div>
   <div class="card small muted">提示：企业微信本身的登录（扫码）过期时，AI 调用会返回“企业微信登录已过期，请在弹出的窗口扫码后重试”，并自动弹出登录窗口；扫码后再让 AI 重试即可。</div>`;
   const pending = SITES.some(s => s.pending);
@@ -2241,6 +2535,7 @@ async function saveSite(id) {
 // ---------- 配置管理 ----------
 let VAULT = { items: [] };
 let VAULT_TAB = 'items'; // 'items' | 'envs'
+let VAULT_SELECTED_ID = 0;
 let ENV_SERVICES = [];
 
 function setVaultTab(tab) {
@@ -2253,27 +2548,31 @@ function goToEnvServices() {
   if (ROUTE === 'vault') render();
   else location.hash = '#/vault';
 }
-async function pageVault(app) {
+async function pageVault(app, epoch) {
   const [vaultResp, envResp] = await Promise.all([
-    api('GET', '/api/vault'),
-    api('GET', '/api/env-services').catch(() => []),
+    api('GET', listURL('/api/vault', 'vault')),
+    api('GET', listURL('/api/env-services', 'env-services')).catch(e => {
+      if (VAULT_TAB === 'envs') throw e;
+      return { items: [], total: 0 };
+    }),
   ]);
-  VAULT = vaultResp || { items: [] };
-  ENV_SERVICES = envResp || [];
+  if (epoch !== renderEpoch) return;
+  VAULT = vaultResp;
+  ENV_SERVICES = envResp.items;
 
-  const tabsHtml = `<div class="tabs" role="tablist" style="margin-top:0;margin-bottom:14px">
-    <button type="button" role="tab" aria-selected="${VAULT_TAB === 'items'}" class="${VAULT_TAB === 'items' ? 'on' : ''}" onclick="setVaultTab('items')">🔑 凭证与配置 (${VAULT.items.length})</button>
-    <button type="button" role="tab" aria-selected="${VAULT_TAB === 'envs'}" class="${VAULT_TAB === 'envs' ? 'on' : ''}" onclick="setVaultTab('envs')">🌐 服务环境 (${ENV_SERVICES.length})</button>
+  const tabsHtml = `<div class="tabs workspace-tabs" role="tablist" aria-label="配置管理">
+    <button type="button" role="tab" aria-selected="${VAULT_TAB === 'items'}" class="${VAULT_TAB === 'items' ? 'on' : ''}" onclick="setVaultTab('items')">凭证与配置（${vaultResp.total}）</button>
+    <button type="button" role="tab" aria-selected="${VAULT_TAB === 'envs'}" class="${VAULT_TAB === 'envs' ? 'on' : ''}" onclick="setVaultTab('envs')">服务环境（${envResp.total}）</button>
   </div>`;
 
   if (VAULT_TAB === 'envs') {
     app.innerHTML = `
-    <div class="card"><h2>配置管理</h2>
+    <div class="page-heading"><h2>配置管理</h2><button type="button" class="pri" onclick="editEnvService(0)">＋ 新建服务环境</button></div>
       ${tabsHtml}
       <p class="muted small">按「服务」管理不同环境（如 <code>dev</code> / <code>test</code> / <code>prod</code>）的基础地址映射，同时支持 <code>http://</code>、<code>https://</code>（含 IP、端口、路径前缀）以及 <code>ws://</code> / <code>wss://</code>。
       同一流程包里即便有多个不同域名的工具，只要绑定各自的服务环境，AI 调用时只需传入逻辑环境名（如 <code>test</code>），系统会自动路由到对应服务的真实地址并自动隔离「登录中心」会话。</p>
-      ${ENV_SERVICES.length === 0 ? '<div class="empty">还没有服务环境。点击下方「＋ 新建服务环境」，让同一个接口一套工具同时覆盖开发、测试、生产环境（无需再录制多份工具）。</div>' : `
-      <table class="env-svc-table">
+      ${ENV_SERVICES.length === 0 ? '<div class="empty">还没有服务环境。新建后，同一套工具就能切换开发、测试和生产环境。</div>' : `
+      <div class="table-scroll"><table class="env-svc-table">
         <colgroup>
           <col class="esv-col-name">
           <col class="esv-col-envs">
@@ -2291,7 +2590,7 @@ async function pageVault(app) {
             <div class="small" style="margin-top:4px">${sv.env_required ? '<span class="badge tools-st-approval">必传环境参数</span>' : `<span class="badge">默认: ${esc(sv.default_env || (sv.envs[0] && sv.envs[0].key) || '')}</span>`}</div>
           </td>
           <td>
-            <div class="env-list">${(sv.envs || []).map(e => {
+            <div class="env-list" data-page-list="service-envs-${sv.id}" data-label="环境地址">${(sv.envs || []).map(e => {
               const isDef = !sv.env_required && sv.default_env === e.key;
               return `<div class="env-list-row"><span class="env-tag">${esc(e.key)}${e.label ? ' · ' + esc(e.label) : ''}${isDef ? ' ★默认' : ''}</span> <code class="small">${esc(e.base_url)}</code></div>`;
             }).join('')}</div>
@@ -2306,30 +2605,72 @@ async function pageVault(app) {
           </td>
         </tr>`;
       }).join('')}
-      </tbody></table>`}
-      <div class="row" style="margin-top:12px"><button type="button" class="pri" onclick="editEnvService(0)">＋ 新建服务环境</button></div>
-    </div>`;
+      </tbody></table></div>`}
+      ${listPager('env-services', envResp, '服务环境列表')}`;
+    mountPageLists(app);
     return;
   }
 
+  const item = VAULT.items.find(it => it.id === VAULT_SELECTED_ID) || VAULT.items[0];
+  VAULT_SELECTED_ID = item?.id || 0;
   app.innerHTML = `
-  <div class="card"><h2>配置管理</h2>
-    ${tabsHtml}
-    <p class="muted small">保存网站账号、密码、API Key 等配置。<b>密码类</b>的值加密保存在本机（密钥在数据目录的 <code>secret.key</code>），页面上默认隐藏；
-    工具模板里用 <code>{{secret.名称}}</code> 或 <code>{{cfg.名称}}</code> 引用，调用时在本机替换——<b>AI 看不到这些值</b>：工具列表和导出文件里只有名称；<b>密码类</b>的值即使被网站原样返回，也会在调用结果、错误信息和日志里被替换成 ******。（普通类适合用户名等不敏感的值，网站返回内容里本来就有的不会被遮盖。）
-    「账号密码」登录方式的网站会自动使用绑定到该网站的账号密码。</p>
-    ${VAULT.items.length === 0 ? '<div class="empty">还没有配置。可以手动添加，也可以在录制里对登录请求点「保存为登录配置」。</div>' : `
-    <table><thead><tr><th>名称</th><th>值</th><th>所属网站</th><th>说明 / 使用位置</th><th></th></tr></thead><tbody>
-    ${VAULT.items.map(it => `<tr>
-      <td><b class="mono">${esc(it.name)}</b><div class="muted small">${it.type === 'secret' ? '🔒 密码类' : '普通'} · 引用 <code>{{${it.type === 'secret' ? 'secret' : 'cfg'}.${esc(it.name)}}}</code></div></td>
-      <td class="mono" id="v-val-${it.id}">${it.has_value ? (it.type === 'secret' ? esc(it.masked || '******') : esc(it.value)) : '<span class="st-bad">未填写</span>'}
-        ${it.type === 'secret' && it.has_value && VAULT.can_reveal ? ` <a href="javascript:revealVault(${it.id})" class="small">显示</a>` : ''}</td>
-      <td class="small mono">${esc(it.site || '-')}</td>
-      <td class="small">${esc(it.note || '')}<div class="muted small">${it.used_by.length ? '用于：' + it.used_by.map(esc).join('、') : ''}</div></td>
-      <td style="text-align:right;white-space:nowrap"><button onclick="editVault(${it.id})">编辑</button> <button class="danger" onclick="delVault(${it.id})">删除</button></td></tr>`).join('')}
-    </tbody></table>`}
-    <div class="row" style="margin-top:12px"><button onclick="editVault(0)">＋ 添加配置</button></div>
+  <div class="workspace-split">
+    <section class="workspace-main" aria-labelledby="vault-title">
+      <div class="page-heading"><h2 id="vault-title">配置管理</h2><button type="button" class="pri" onclick="editVault(0)">＋ 添加配置</button></div>
+      ${tabsHtml}
+      <details class="section-help"><summary>凭证的存储与引用</summary>
+        <p>密码类配置加密保存在本机，页面上默认隐藏。工具模板可以用 <code>{{secret.名称}}</code> 或 <code>{{cfg.名称}}</code> 引用。密码类的值会在调用结果、错误信息和日志中遮罩。</p>
+        <p>使用「账号密码」登录的网站会读取绑定到该网站的账号密码。</p>
+      </details>
+      ${VAULT.items.length ? `<div class="table-scroll"><table class="vault-list"><thead><tr><th>名称</th><th>值</th><th>所属网站</th></tr></thead><tbody>
+      ${VAULT.items.map(it => `<tr class="click ${it.id === VAULT_SELECTED_ID ? 'sel' : ''}" onclick="selectVaultItem(${it.id})">
+        <th scope="row"><button type="button" class="row-title mono" data-vault-choice="${it.id}" aria-controls="vault-detail" ${it.id === VAULT_SELECTED_ID ? 'aria-current="true"' : ''}>${esc(it.name)}</button>
+          <div class="muted small">${it.type === 'secret' ? '密码类' : '普通'}</div></th>
+        <td class="mono">${vaultValue(it)}</td><td class="mono">${esc(it.site || '—')}</td>
+      </tr>`).join('')}</tbody></table></div>` : '<div class="empty">还没有配置。可手动添加，或从录制的登录请求保存。</div>'}
+      ${listPager('vault', vaultResp, '凭证与配置列表')}
+    </section>
+    <aside id="vault-detail" class="workspace-inspector" aria-label="配置详情"></aside>
   </div>`;
+  renderVaultDetail(item);
+}
+function vaultValue(it) {
+  if (!it.has_value) return '<span class="st-bad">未填写</span>';
+  return esc(it.type === 'secret' ? (it.masked || '******') : it.value);
+}
+function selectVaultItem(id) {
+  const it = VAULT.items.find(item => item.id === id);
+  if (!it) return;
+  VAULT_SELECTED_ID = id;
+  document.querySelectorAll('.vault-list [data-vault-choice]').forEach(button => {
+    const active = +button.dataset.vaultChoice === id;
+    button.closest('tr').classList.toggle('sel', active);
+    if (active) button.setAttribute('aria-current', 'true');
+    else button.removeAttribute('aria-current');
+  });
+  renderVaultDetail(it);
+  scrollToInspector($('#vault-detail'));
+}
+function renderVaultDetail(it) {
+  const detail = $('#vault-detail');
+  if (!it) {
+    detail.innerHTML = '<h3>配置详情</h3><div class="empty">选择一项配置查看详情</div>';
+    return;
+  }
+  const secret = it.type === 'secret';
+  detail.innerHTML = `
+    <div class="inspector-heading"><h3 class="mono">${esc(it.name)}</h3>
+      <div class="row"><button type="button" class="pri" onclick="editVault(${it.id})">编辑</button>
+        <button type="button" class="danger" onclick="delVault(${it.id})">删除</button></div></div>
+    <dl class="inspector-facts">
+      <dt>类型</dt><dd>${secret ? '密码类' : '普通'}</dd>
+      <dt>值</dt><dd><span class="mono" id="v-val-${it.id}">${vaultValue(it)}</span>
+        ${secret && it.has_value && VAULT.can_reveal ? `<button type="button" class="sm reveal-button" onclick="revealVault(${it.id},this)">显示</button>` : ''}</dd>
+      <dt>所属网站</dt><dd class="mono">${esc(it.site || '—')}</dd>
+      <dt>模板引用</dt><dd><code>{{${secret ? 'secret' : 'cfg'}.${esc(it.name)}}}</code></dd>
+      ${it.note ? `<dt>说明</dt><dd>${esc(it.note)}</dd>` : ''}
+      <dt>使用工具</dt><dd>${(it.used_by || []).map(esc).join('、') || '—'}</dd>
+    </dl>`;
 }
 let ENV_FORM_ROWS = [];
 function collectEnvFormRows() {
@@ -2357,10 +2698,13 @@ function renderEnvFormRows(rows, defIdx) {
       <td><input class="es-url mono" value="${esc(r.base_url)}" placeholder="http://10.0.1.5:8080 或 https://api.example.com"></td>
       <td><button type="button" class="sm danger" onclick="removeEnvFormRow(${i})" ${rows.length <= 1 ? 'disabled' : ''}>×</button></td>
     </tr>`).join('');
+  mountListPaging(box, 'env-address-rows', '环境地址映射');
 }
 function addEnvFormRow() {
   const { rows, defIdx } = collectEnvFormRows();
   rows.push({ key: '', label: '', base_url: '' });
+  const page = listPage('env-address-rows');
+  page.page = Math.ceil(rows.length / page.pageSize);
   renderEnvFormRows(rows, defIdx);
 }
 function removeEnvFormRow(idx) {
@@ -2461,9 +2805,22 @@ async function bindMatchedEnvTools(id) {
     render();
   } catch (e) { toast('绑定失败：' + e.message, 5000); }
 }
-async function revealVault(id) {
-  try { const r = await api('POST', `/api/vault/${id}/reveal`); const el = $('#v-val-' + id); el.textContent = r.value; setTimeout(() => render(), 15000); }
-  catch (e) { toast(e.message, 5000); }
+async function revealVault(id, button) {
+  const value = $('#v-val-' + id);
+  const masked = value.textContent;
+  button.disabled = true;
+  try {
+    const r = await api('POST', `/api/vault/${id}/reveal`);
+    if (!value.isConnected) return;
+    value.textContent = r.value;
+    setTimeout(() => {
+      value.textContent = masked;
+      button.disabled = false;
+    }, 15000);
+  } catch (e) {
+    button.disabled = false;
+    toast(e.message, 5000);
+  }
 }
 async function editVault(id) {
   const it = id ? VAULT.items.find(x => x.id === id) : { id: 0, name: '', type: 'secret', value: '', site: '', note: '', has_value: false };
@@ -2529,15 +2886,23 @@ function mwAddr(m) {
   if (m.type === 'redis' && c.redis_mode && c.redis_mode !== 'standalone') return c.addrs;
   return `${c.host}:${c.port}`;
 }
-async function pageMiddleware(app) {
-  MW = await api('GET', '/api/middleware');
-  const audit = await api('GET', '/api/middleware/audit?limit=100');
+async function pageMiddleware(app, epoch) {
+  const [middleware, auditPage] = await Promise.all([
+    api('GET', listURL('/api/middleware', 'middleware')),
+    api('GET', listURL('/api/middleware/audit', 'middleware-audit')),
+  ]);
+  if (epoch !== renderEpoch) return;
+  MW = middleware;
+  const audit = auditPage.items;
   app.innerHTML = `
-  <div class="card"><h2>中间件管理</h2>
+  <div class="page-heading"><h2>中间件管理</h2>
+    <div class="row"><button class="pri" onclick="editMW(0,'mysql')">＋ 数据库</button><button class="pri" onclick="editMW(0,'redis')">＋ Redis</button><button class="pri" onclick="editMW(0,'mq')">＋ 消息队列</button><button class="pri" onclick="editMW(0,'websocket')">＋ WebSocket</button></div>
+  </div>
+  <div class="card">
     <p class="muted small">在这里登记数据库（MySQL / OceanBase）、Redis、消息队列（RocketMQ / Kafka / RabbitMQ）、WebSocket（终端或 SQL 控制台），再把它们加入「流程包」。流程包开启后，AI 会看到 <code>db_query</code>、<code>redis_command</code>、<code>mq_send</code>、<code>pod_read_log</code>、<code>ws_sql_query</code> 等通用工具，
     但<b>只能做你开启了权限的操作</b>，没开启的会收到「无权限」错误。<b>密码加密保存在「配置管理」里，AI 看不到</b>（工具列表、调用结果、错误、日志、导出文件里都不会出现）；连接地址也不会出现在工具说明里。</p>
     ${MW.items.length === 0 ? '<div class="empty">还没有中间件。点下面的按钮添加第一个。</div>' : `
-    <table><thead><tr><th>名称</th><th>类型 / 地址</th><th>权限</th><th>范围 / 限制</th><th>流程包</th><th></th></tr></thead><tbody>
+    <div class="table-scroll"><table><thead><tr><th>名称</th><th>类型 / 地址</th><th>权限</th><th>范围 / 限制</th><th>流程包</th><th></th></tr></thead><tbody>
     ${MW.items.map(m => `<tr>
       <td><b>${esc(m.name)}</b><div class="muted small">${esc(m.config.description || '')}</div></td>
       <td class="mw-addr"><span class="mw-type t-${esc(m.type)}">${esc(m.kind_label)}</span><div class="mono small">${esc(mwAddr(m))}${m.config.database ? ' / ' + esc(m.config.database) : ''}</div>
@@ -2546,15 +2911,16 @@ async function pageMiddleware(app) {
       <td class="small">${esc(mwScope(m))}</td>
       <td class="small mw-packs">${m.packs.length ? m.packs.map(esc).join('、') : '<span class="muted">未加入</span>'}</td>
       <td style="text-align:right;white-space:nowrap"><button onclick="testMWSaved(${m.id},this)">测试连接</button> <button onclick="editMW(${m.id})">编辑</button> <button class="danger" onclick="delMW(${m.id})">删除</button></td></tr>`).join('')}
-    </tbody></table>`}
-    <div class="row" style="margin-top:12px"><button class="pri" onclick="editMW(0,'mysql')">＋ 数据库</button><button class="pri" onclick="editMW(0,'redis')">＋ Redis</button><button class="pri" onclick="editMW(0,'mq')">＋ 消息队列</button><button class="pri" onclick="editMW(0,'websocket')">＋ WebSocket</button></div>
+    </tbody></table></div>`}
+    ${listPager('middleware', middleware, '中间件列表')}
   </div>
-  <div class="card"><div class="row"><h3 class="grow" style="margin:0">操作审计</h3><span class="muted small">最近 100 条 · AI 对中间件的每次调用（包括被拒绝的）</span><button onclick="render()">刷新</button><button class="danger" onclick="clearAudit()">清空</button></div>
-    ${audit.length === 0 ? '<div class="empty">还没有调用记录</div>' : `<table class="audit"><thead><tr><th>时间</th><th>客户端</th><th>中间件</th><th>工具 / 操作</th><th>权限</th><th>结果</th></tr></thead><tbody>
+  <div class="card"><div class="row"><h3 class="grow" style="margin:0">操作审计</h3><span class="muted small">AI 对中间件的调用记录，包含被拒绝的调用</span><button onclick="render()">刷新</button><button class="danger" onclick="clearAudit()">清空</button></div>
+    ${audit.length === 0 ? '<div class="empty">还没有调用记录</div>' : `<div class="table-scroll"><table class="audit"><thead><tr><th>时间</th><th>客户端</th><th>中间件</th><th>工具 / 操作</th><th>权限</th><th>结果</th></tr></thead><tbody>
     ${audit.map(e => `<tr><td class="small mono" style="white-space:nowrap">${esc(e.ts.replace('T', ' ').slice(0, 19))}</td><td class="small">${esc(e.client)}</td><td>${esc(e.mw)}</td>
       <td><span class="mono small">${esc(e.tool)}</span><div class="mono small muted act">${esc(e.action)}</div></td><td class="small">${esc(e.perm)}</td>
       <td class="small">${e.allowed && !e.result.startsWith('执行失败') ? '<span class="st-ok">✔ ' + esc(e.result) + '</span>' : '<span class="st-bad">' + (e.allowed ? '' : '✘ ') + esc(e.result) + '</span>'}${e.ms ? ` <span class="muted">${e.ms}ms</span>` : ''}</td></tr>`).join('')}
-    </tbody></table>`}
+    </tbody></table></div>`}
+    ${listPager('middleware-audit', auditPage, '操作审计')}
   </div>`;
 }
 function mwScope(m) {
@@ -2608,7 +2974,7 @@ function openMWEditor(m) {
     <label>连接类型</label><div class="row"><label class="chk"><input type="radio" name="mw-wsmode" value="terminal" ${sql ? '' : 'checked'} onchange="mwFormUI()"> 终端</label><label class="chk"><input type="radio" name="mw-wsmode" value="sql_console" ${sql ? 'checked' : ''} onchange="mwFormUI()"> SQL 控制台</label></div>
     <label>WebSocket 地址 *</label><textarea id="mw-url" class="mono" style="min-height:68px" placeholder="wss://example.com/ws/ssh?appCode={{app_code}}&podName={{pod_name}}&namespace={{namespace}}&serviceName={{service_name}}">${esc(c.url || '')}</textarea>
     <label>发送的文本帧</label><textarea id="mw-msgs" class="mono" style="min-height:68px" placeholder="${m.fromRecording ? '写一条模板，把命令或 SQL 的位置写成占位符' : '一行一条'}">${esc((c.ws_messages || []).join('\n'))}</textarea>
-    ${m.fromRecording ? `<div class="full f-term"><label>录到的帧（只读，不会发送）</label><pre class="mono" style="max-height:160px;overflow:auto">${wsRender(m.recordedBody || '', '→')}</pre></div>
+    ${m.fromRecording ? `<div class="full f-term recorded-ws-frames"><label>录到的帧（只读，不会发送）</label>${wsRender(m.recordedBody || '', '→', 'middleware-recorded-frames', '录到的帧')}</div>
     <div class="full f-term"><div class="notice">保存的是终端式的文本帧模板。请另写一条模板，把命令的位置写成 <code>{{command}}</code>。上面录到的帧只作对照，不会写入模板，测试连接和以后的调用也都不会自动发出这些帧。查询参数如果每次不同，写成 <code>{{参数名}}</code>。登录用「登录中心」的 Cookie。二进制帧、子协议和按响应决定的初始化不在这个连接里重放。</div></div>` : `<div class="full f-term"><p class="muted small" style="margin:0">认证用这个地址对应网站在「登录中心」里的 Cookie，不在这里填密码。默认的两行帧是：先发命令，再发一个回车。</p></div>`}
     <div class="full f-sql"><p class="muted small" style="margin:0">在消息里用 <code>{{sql}}</code> 表示要执行的语句。spaceCode、dsId、envId、envType、dbType 写成 <code>{{ds.space_code}}</code>、<code>{{ds.ds_id}}</code> 等，保存时按所选数据源自动填入，不会成为 AI 参数。登录令牌用 <code>{{header.sso-epctoken}}</code>，不要写入字面值。测试连接只做握手，不会执行 SQL。</p></div>
     <label class="f-sql" for="mw-approval">审批模式</label><div class="f-sql"><select id="mw-approval" onchange="mwApprovalHint()"><option value="always" ${c.approval !== 'off' ? 'selected' : ''}>每次审批</option><option value="off" ${c.approval === 'off' ? 'selected' : ''}>关闭</option></select><p id="mw-approval-hint" class="notice" style="margin:8px 0 0"${c.approval === 'off' ? '' : ' hidden'}>关闭后 AI 可直接执行查询，只读/LIMIT/索引等守卫仍生效。</p></div>
@@ -2656,7 +3022,7 @@ function dsTableHTML(rows) {
   const list = (rows && rows.length) ? rows : [{ alias: '', ds_id: '', env_id: '', env_type: 'PROD', description: '' }];
   return `<div class="full f-sql"><div class="row" style="margin:10px 0 6px"><h3 style="margin:0">数据源</h3><span class="muted small grow">填写「名称」「数据源 ID」「envId」「envType」「说明（给 AI 看）」。名称和说明会列在工具描述里，供 AI 选择数据库。数据源 ID、envId、envType 三个值一起确定一个库，只保存在本机。envType 默认为 PROD。可在数据平台对该库录制一次查询，从 execute 消息里复制这三个值。</span><button type="button" class="sm" onclick="addDSRow()">添加</button></div>
     <table class="ds-table"><thead><tr><th>名称</th><th>数据源ID</th><th>envId</th><th>envType</th><th>说明（给AI看）</th><th></th></tr></thead>
-    <tbody id="mw-ds-body">${list.map(dsRowHTML).join('')}</tbody></table></div>`;
+    <tbody id="mw-ds-body" data-page-list="middleware-datasources" data-label="数据源">${list.map(dsRowHTML).join('')}</tbody></table></div>`;
 }
 function dsRowHTML(d) {
   d = d || {};
@@ -2678,12 +3044,17 @@ function addDSRow() {
   const tb = $('#mw-ds-body');
   if (!tb) return;
   tb.insertAdjacentHTML('beforeend', dsRowHTML({ env_type: 'PROD' }));
+  const page = listPage(tb.dataset.pageList);
+  page.page = Math.ceil(tb.children.length / page.pageSize);
+  mountedListDraws.get(tb)?.();
 }
 function delDSRow(btn) {
   const tr = btn.closest('tr');
   if (tr) tr.remove();
   const tb = $('#mw-ds-body');
-  if (tb && !tb.children.length) addDSRow();
+  if (!tb) return;
+  if (!tb.children.length) addDSRow();
+  else mountedListDraws.get(tb)?.();
 }
 function toggleDSAdv(btn) {
   const tr = btn.closest('tr');
@@ -3603,7 +3974,8 @@ function renderFlowStepToolBody(s, si, stage, steps) {
         ${(knownParams.length === 0 && extraKeys.length === 0)
           ? '<div class="muted small">当前子工具没有声明入参，如需额外字段可点击下方按钮添加。</div>'
           : `<table class="flow-param-table">
-              <tr><th style="width:24%">入参字段</th><th>来源与取值（选「工具入参」自动同步到上方「2. 对外入参定义」）</th><th style="width:76px">操作</th></tr>
+              <thead><tr><th style="width:24%">入参字段</th><th>来源与取值（选「工具入参」自动同步到上方「2. 对外入参定义」）</th><th style="width:76px">操作</th></tr></thead>
+              <tbody data-page-list="flow-step-args-${si}" data-label="节点入参映射">
               ${knownParams.map(p => `
                 <tr class="f-step-arg-row">
                   <td>
@@ -3620,7 +3992,7 @@ function renderFlowStepToolBody(s, si, stage, steps) {
                   <td>${renderFlowArgControl(si, k, curArgs[k] ?? '', prevSteps)}</td>
                   <td><button type="button" class="sm danger" onclick="removeFlowStepArg(${si}, '${esc(k)}')">移除</button></td>
                 </tr>`).join('')}
-            </table>`}
+              </tbody></table>`}
         <div class="row" style="margin-top:8px">
           <button type="button" class="sm" onclick="addFlowStepCustomArg(${si})">＋ 添加额外入参</button>
           <span class="muted small">选「前置节点出参」时，已自动提供上游样本字段联想</span>
@@ -3666,14 +4038,15 @@ function renderFlowStepScriptBody(s, si, stage, steps) {
         ${argKeys.length === 0
           ? '<div class="muted small">可选：显式声明脚本依赖的入参变量（未配置时脚本也可直接读 <code>input.*</code> 和 <code>steps.*</code>）。</div>'
           : `<table class="flow-param-table">
-              <tr><th style="width:24%">脚本变量名</th><th>来源与取值（选「工具入参」自动同步到上方「2. 对外入参定义」）</th><th style="width:76px">操作</th></tr>
+              <thead><tr><th style="width:24%">脚本变量名</th><th>来源与取值（选「工具入参」自动同步到上方「2. 对外入参定义」）</th><th style="width:76px">操作</th></tr></thead>
+              <tbody data-page-list="flow-step-args-${si}" data-label="脚本入参映射">
               ${argKeys.map(k => `
                 <tr class="f-step-arg-row">
                   <td><input class="f-step-arg-key mono" value="${esc(k)}" placeholder="变量名" onchange="onFlowArgInputChange()"></td>
                   <td>${renderFlowArgControl(si, k, curArgs[k] ?? '', prevSteps)}</td>
                   <td><button type="button" class="sm danger" onclick="removeFlowStepArg(${si}, '${esc(k)}')">移除</button></td>
                 </tr>`).join('')}
-            </table>`}
+              </tbody></table>`}
         <div class="row" style="margin-top:8px">
           <button type="button" class="sm" onclick="addFlowStepCustomArg(${si})">＋ 添加脚本入参</button>
           <span class="muted small">${isJS ? '映射的字段可在脚本中直接按变量名、<code>params.字段</code> 或 <code>input.字段</code> 读取' : '映射的字段会随 stdin JSON 的 <code>params</code> 与 <code>input</code> 一并传入'}</span>
@@ -3741,8 +4114,8 @@ function drawFlowEditor() {
         </div>
         <label>放进流程包</label>
         <div>
-          <div class="row">${st.packs.map(p => `<label class="chk"><input type="checkbox" class="f-pack" value="${p.id}" ${st.packSel.has(p.id) ? 'checked' : ''}> ${esc(p.name)} ${p.enabled ? '<span class="badge" style="background:#dcfce7;color:#15803d">已开启</span>' : ''}</label>`).join('')}
-            <input id="f-newpack" placeholder="或新建流程包，如：自动化工具" style="width:210px"></div>
+          <div class="row" data-page-list="flow-edit-packs" data-label="可选流程包">${st.packs.map(p => `<label class="chk"><input type="checkbox" class="f-pack" value="${p.id}" ${st.packSel.has(p.id) ? 'checked' : ''}> ${esc(p.name)} ${p.enabled ? '<span class="badge" style="background:#dcfce7;color:#15803d">已开启</span>' : ''}</label>`).join('')}</div>
+          <input id="f-newpack" placeholder="或新建流程包，如：自动化工具" style="width:210px">
           <div class="muted small" style="margin-top:4px">提示：可只把编排后的总工具放进「已开启」流程包，原子子工具无需对 AI 暴露。</div>
         </div>
       </div>
@@ -3761,7 +4134,8 @@ function drawFlowEditor() {
         ${(t.params || []).length === 0
           ? '<div class="muted small">当前没有对外入参（若脚本/工具不需要传参可直接测试，或在下方工具节点中将参数来源设为「工具入参」自动添加）。</div>'
           : `<table class="flow-param-table">
-              <tr><th style="width:170px">参数名 *</th><th style="width:76px">类型</th><th style="width:40px;text-align:center">必填</th><th style="width:96px">默认值</th><th style="width:168px">测试值 (仅测试)</th><th>说明（给 AI 看）</th><th style="width:56px">操作</th></tr>
+              <thead><tr><th style="width:170px">参数名 *</th><th style="width:76px">类型</th><th style="width:40px;text-align:center">必填</th><th style="width:96px">默认值</th><th style="width:168px">测试值 (仅测试)</th><th>说明（给 AI 看）</th><th style="width:56px">操作</th></tr></thead>
+              <tbody data-page-list="flow-edit-params" data-label="对外入参">
               ${(t.params || []).map((p, i) => `<tr data-pi="${i}">
                 <td><input class="fp-name mono" value="${esc(p.name)}" placeholder="param_name"></td>
                 <td><select class="fp-type">${['string','number','integer','boolean','object','array'].map(x => `<option ${x === (p.type || 'string') ? 'selected' : ''}>${x}</option>`).join('')}</select></td>
@@ -3771,13 +4145,13 @@ function drawFlowEditor() {
                 <td><input class="fp-desc" value="${esc(p.description || '')}" placeholder="参数用途说明"></td>
                 <td><button type="button" class="sm danger" onclick="removeFlowParam(${i})">删除</button></td>
               </tr>`).join('')}
-            </table>`}
+              </tbody></table>`}
       </div>
     </fieldset>
 
     <fieldset class="flow-sec">
       <legend>3. 节点编排流水线（共 ${steps.length} 个节点）</legend>
-      <div id="f-steps-list" class="flow-steps-list">
+      <div id="f-steps-list" class="flow-steps-list" data-page-list="flow-steps" data-label="编排节点">
         ${steps.map((s, si) => {
           const stg = st._stages[si];
           return `<div class="flow-step-card" data-si="${si}">
@@ -3874,6 +4248,8 @@ function insertFlowOutputVar(token) {
 function addFlowParam() {
   collectFlowForm();
   FLOW_STATE.tool.params.push({ name: '', type: 'string', required: true, default: '', test_value: '', description: '' });
+  const page = listPage('flow-edit-params');
+  page.page = Math.ceil(FLOW_STATE.tool.params.length / page.pageSize);
   drawFlowEditor();
 }
 
@@ -3955,6 +4331,10 @@ function addFlowStepCustomArg(si) {
   while (s.args['arg_' + idx] !== undefined) idx += 1;
   const key = 'arg_' + idx;
   s.args[key] = `{{input.${key}}}`;
+  const listKey = `flow-step-args-${si}`;
+  const page = listPage(listKey);
+  const count = $(`[data-page-list="${listKey}"]`)?.children.length || 0;
+  page.page = Math.floor(count / page.pageSize) + 1;
   syncFlowDerivedParams();
   drawFlowEditor();
 }
@@ -4000,6 +4380,8 @@ function addFlowStep(kind) {
   } else {
     steps.push({ id: flowUniqueStepId(steps, 'script'), name: '脚本处理', kind: 'script', runtime: 'builtin_js', code: FLOW_SAMPLES.builtin_js });
   }
+  const page = listPage('flow-steps');
+  page.page = Math.ceil(steps.length / page.pageSize);
   drawFlowEditor();
 }
 
@@ -4011,6 +4393,8 @@ function moveFlowStep(si, delta) {
   const [item] = steps.splice(si, 1);
   steps.splice(target, 0, item);
   if (steps[0]) steps[0].parallel_with_prev = false;
+  const page = listPage('flow-steps');
+  page.page = Math.floor(target / page.pageSize) + 1;
   drawFlowEditor();
 }
 
@@ -4064,7 +4448,7 @@ function renderFlowRunResult(r) {
       <span class="muted small">总耗时 ${r.duration_ms ?? 0} ms · 执行节点 ${traces.length} 个</span>
     </div>
     ${r.error ? `<div class="notice" style="margin-bottom:10px">${esc(r.error)}</div>` : ''}
-    ${traces.length ? `<div class="trace-list">${traces.map(tr => `
+    ${traces.length ? `<div class="trace-list" data-page-list="flow-run-traces" data-label="执行节点">${traces.map((tr, ti) => `
       <div class="trace-card ${tr.status === 'ok' ? 'trace-ok' : 'trace-err'}">
         <div class="trace-head">
           <b class="${tr.status === 'ok' ? 'st-ok' : 'st-bad'}">${tr.status === 'ok' ? '✓' : '✕'}</b>
@@ -4077,7 +4461,7 @@ function renderFlowRunResult(r) {
         ${tr.error ? `<div class="notice" style="margin-top:8px">${esc(tr.error)}</div>` : ''}
         ${tr.input !== undefined ? `<details style="margin-top:6px"><summary class="small">节点入参</summary><pre>${esc(formatTraceVal(tr.input))}</pre></details>` : ''}
         ${Array.isArray(tr.sub_calls) && tr.sub_calls.length ? `<details open style="margin-top:6px"><summary class="small">脚本内动态调用 callTool（共 ${tr.sub_calls.length} 次）</summary>
-          <div class="trace-subcalls">${tr.sub_calls.map((sc, sci) => `
+          <div class="trace-subcalls" data-page-list="flow-run-subcalls-${ti}" data-label="动态调用">${tr.sub_calls.map((sc, sci) => `
             <div class="trace-subcall ${sc.status === 'ok' ? '' : 'err'}">
               <div class="trace-head">
                 <b class="${sc.status === 'ok' ? 'st-ok' : 'st-bad'}">${sc.status === 'ok' ? '✓' : '✕'}</b>
