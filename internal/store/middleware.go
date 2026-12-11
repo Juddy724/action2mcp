@@ -1,6 +1,7 @@
 package store
 
 import (
+	"action2mcp/internal/approval"
 	"action2mcp/internal/mwconfig"
 	"action2mcp/internal/pagination"
 	"database/sql"
@@ -11,16 +12,19 @@ import (
 )
 
 type AuditEntry struct {
-	ID      int64  `json:"id"`
-	TS      string `json:"ts"`
-	Client  string `json:"client"`
-	MW      string `json:"mw"`
-	Tool    string `json:"tool"`
-	Action  string `json:"action"`
-	Perm    string `json:"perm"`
-	Allowed bool   `json:"allowed"`
-	Result  string `json:"result"`
-	MS      int64  `json:"ms"`
+	ID            int64  `json:"id"`
+	TS            string `json:"ts"`
+	Client        string `json:"client"`
+	MW            string `json:"mw"`
+	Tool          string `json:"tool"`
+	Action        string `json:"action"`
+	Perm          string `json:"perm"`
+	Allowed       bool   `json:"allowed"`
+	Result        string `json:"result"`
+	ResultPreview string `json:"result_preview,omitempty"`
+	ResultFull    string `json:"-"`
+	HasFullResult bool   `json:"has_full_result,omitempty"`
+	MS            int64  `json:"ms"`
 }
 
 func (s *Store) ListMiddleware() ([]*mwconfig.Middleware, error) {
@@ -119,7 +123,8 @@ func (s *Store) ExposedMiddleware() ([]*mwconfig.Middleware, map[int64][]string)
 	return out, names
 }
 
-const listAuditSQL = `SELECT id,ts,client,mw,tool,action,perm,allowed,result,ms FROM mw_audit`
+const listAuditSQL = `SELECT id,ts,client,mw,tool,action,perm,allowed,result,ms,result_preview,
+ CASE WHEN result_full<>'' AND result_full<>result_preview THEN 1 ELSE 0 END FROM mw_audit`
 
 func auditFilter(mw string) (string, []any) {
 	if mw != "" {
@@ -131,7 +136,8 @@ func auditFilter(mw string) (string, []any) {
 func scanAudit(rows *sql.Rows) (AuditEntry, error) {
 	var e AuditEntry
 	var allowed int
-	err := rows.Scan(&e.ID, &e.TS, &e.Client, &e.MW, &e.Tool, &e.Action, &e.Perm, &allowed, &e.Result, &e.MS)
+	err := rows.Scan(&e.ID, &e.TS, &e.Client, &e.MW, &e.Tool, &e.Action, &e.Perm, &allowed, &e.Result, &e.MS,
+		&e.ResultPreview, &e.HasFullResult)
 	e.Allowed = allowed != 0
 	return e, err
 }
@@ -163,9 +169,18 @@ func (s *Store) AuditPage(mw string, page pagination.Request) (pagination.Result
 		listAuditSQL+where+` ORDER BY id DESC`, scanAudit, args...)
 }
 
-// AppendAudit stores one already-scrubbed/clipped audit row and keeps the newest 5000.
+func (s *Store) AuditResult(id int64) (string, bool, error) {
+	var full string
+	if err := s.db.QueryRow(`SELECT result_full FROM mw_audit WHERE id=?`, id).Scan(&full); err != nil {
+		return "", false, err
+	}
+	return full, approval.StoredResultTruncated(full), nil
+}
+
+// AppendAudit stores an already scrubbed audit row and keeps the newest 5000.
 func (s *Store) AppendAudit(e AuditEntry) {
-	s.db.Exec(`INSERT INTO mw_audit(ts,client,mw,tool,action,perm,allowed,result,ms) VALUES(?,?,?,?,?,?,?,?,?)`,
-		now(), e.Client, e.MW, e.Tool, e.Action, e.Perm, b2i(e.Allowed), e.Result, e.MS)
+	preview, full := approval.ResultForStorage(e.ResultFull)
+	s.db.Exec(`INSERT INTO mw_audit(ts,client,mw,tool,action,perm,allowed,result,ms,result_preview,result_full) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+		now(), e.Client, e.MW, e.Tool, e.Action, e.Perm, b2i(e.Allowed), e.Result, e.MS, preview, full)
 	s.db.Exec(`DELETE FROM mw_audit WHERE id <= (SELECT MAX(id) FROM mw_audit) - 5000`)
 }

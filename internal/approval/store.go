@@ -233,9 +233,20 @@ func (s *SQLStore) Result(id int64) (string, bool, error) {
 	if full == "" {
 		full = result
 	}
-	truncated := strings.Contains(full, approvalResultFullCapNote)
-	return full, truncated, nil
+	return full, StoredResultTruncated(full), nil
 }
+
+// ResultForStorage applies the history view's preview and retention limits to
+// an already scrubbed execution result.
+func ResultForStorage(result string) (preview, full string) {
+	full, _ = capApprovalResultFull(result)
+	return previewApprovalResult(full), full
+}
+
+func StoredResultTruncated(full string) bool {
+	return strings.Contains(full, approvalResultFullCapNote)
+}
+
 func (s *SQLStore) Exists(id int64) (bool, error) {
 	var exists int
 	err := s.db.QueryRow(`SELECT 1 FROM approvals WHERE id=?`, id).Scan(&exists)
@@ -245,8 +256,7 @@ func (s *SQLStore) Exists(id int64) (bool, error) {
 	return err == nil, err
 }
 func (s *SQLStore) SaveResult(id int64, result string) error {
-	full, _ := capApprovalResultFull(result)
-	summary := previewApprovalResult(full)
-	_, err := s.db.Exec(`UPDATE approvals SET result=?, result_full=? WHERE id=?`, summary, full, id)
+	preview, full := ResultForStorage(result)
+	_, err := s.db.Exec(`UPDATE approvals SET result=?, result_full=? WHERE id=?`, preview, full, id)
 	return err
 }

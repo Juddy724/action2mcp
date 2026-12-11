@@ -1,6 +1,6 @@
 # Architecture
 
-Action2MCP remains version **0.6.2**, with database user version **12**. Package extraction does not change the CLI, HTTP routes, MCP methods, configuration JSON, saved-data paths or approval policy.
+Action2MCP **0.7.14** uses SQLite schema version **14**. The migration adds result previews and stored output to the middleware audit log. Earlier audit entries retain their original operation and status.
 
 ## Packages
 
@@ -23,7 +23,7 @@ Action2MCP remains version **0.6.2**, with database user version **12**. Package
 | `internal/execution` | Tool models/configuration/draft building, template binding/rendering, complete sensitivity/preview policy, frozen prepared calls, HTTP/WS send/retry/relogin orchestration, WS SQL/EXPLAIN handling, presentation and final secret scrubbing. Login state, cookies/header acquisition and generated-console refresh are explicit ports; no App/Store/browser instance is passed in. |
 | `internal/middleware` | Native MySQL/OceanBase, Redis and Kafka/RabbitMQ/RocketMQ drivers; SQL AST and key/topic scope enforcement, execution/result budgets, client pool and invalidation. No App/browser/store/vault imports. WebSocket and SQL-console orchestration live in `mwtools`. |
 | `internal/mwconfig` | Middleware/datasource configuration DTOs, normalization, permission labels, SQL-console tool generation/fingerprints and legacy SQL default promotion. Password overrides are private and never serialized. |
-| `internal/store` | SQLite schema/migrations (user version 12), settings, tools/packs, cookies, middleware CRUD and the bounded audit log. Shares one handle with recording/site/approval repositories. |
+| `internal/store` | SQLite schema/migrations (user version 14), settings, tools/packs, cookies, middleware CRUD and the bounded audit log with result previews. Shares one handle with recording/site/approval repositories. |
 | `internal/analysis` | MCP recording-analysis pack (`rec_*` tools): listing, annotation, draft preparation, sanitization/parameterization and saving, behind a consumer-owned `Repository` and callbacks for schema, validation, list_changed and loaded packs. |
 | `internal/invoke` | Approval-gated invocation: pending records, waits, edit/preview operations, edit-prefix and the final commit gate (pack exposure, tool revision, console fingerprint, prepared fingerprint). Test hooks/timeouts are read late through callbacks. |
 | `internal/mwtools` | Middleware MCP tools: catalog/descriptions, permission checks and audit, native driver routing, WebSocket terminals and SQL consoles (through `invoke`). Repository/secrets/login are narrow ports. |

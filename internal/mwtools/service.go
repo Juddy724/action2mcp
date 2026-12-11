@@ -32,6 +32,7 @@ type Repository interface {
 type Secrets interface {
 	Lookup(name string) (string, bool)
 	Scrub(s string) string
+	ScrubAuditResult(s string, values []string) string
 }
 
 // mwLogin is the site-session surface used by WebSocket middleware.
@@ -137,14 +138,15 @@ func IsTool(name string) (ToolDef, bool) {
 }
 
 type mwCall struct {
-	a         *Service
-	m         *mwconfig.Middleware
-	tool      string
-	client    string
-	action    string
-	perm      string
-	auditNote string
-	start     time.Time
+	a            *Service
+	m            *mwconfig.Middleware
+	tool         string
+	client       string
+	action       string
+	perm         string
+	auditNote    string
+	auditSecrets []string
+	start        time.Time
 }
 
 func uniq(in []string) []string {
@@ -192,7 +194,7 @@ func (a *Service) Audit(e store.AuditEntry) {
 		}
 		return s
 	}
-	e.Client, e.MW, e.Action, e.Result = clip(e.Client, 80), clip(e.MW, 80), clip(e.Action, 600), clip(e.Result, 300)
+	e.Client, e.MW, e.Action, e.Result = clip(e.Client, 80), clip(e.MW, 80), a.secrets.Scrub(e.Action), clip(e.Result, 300)
 	a.repo.AppendAudit(e)
 }
 
@@ -386,16 +388,22 @@ func (c *mwCall) blocked(msg string) string {
 }
 
 func (c *mwCall) failed(msg string) (string, bool) {
-	ms := time.Since(c.start).Milliseconds()
 	auditMsg := msg
 	if !strings.HasPrefix(auditMsg, "执行失败") {
 		auditMsg = "执行失败：" + auditMsg
 	}
-	if c.auditNote != "" {
-		auditMsg = auditMsg + "（" + c.auditNote + "）"
-	}
-	c.a.Audit(store.AuditEntry{Client: c.client, MW: c.m.Name, Tool: c.tool, Action: c.action, Perm: c.perm, Allowed: true, Result: auditMsg, MS: ms})
+	c.auditCompleted(auditMsg, msg)
 	return msg, true
+}
+
+func (c *mwCall) auditCompleted(summary, scrubbedResult string) {
+	if c.auditNote != "" {
+		summary += "（" + c.auditNote + "）"
+	}
+	c.a.Audit(store.AuditEntry{
+		Client: c.client, MW: c.m.Name, Tool: c.tool, Action: c.action, Perm: c.perm, Allowed: true,
+		Result: summary, ResultFull: scrubbedResult, MS: time.Since(c.start).Milliseconds(),
+	})
 }
 
 func isDBQueryTool(name string) bool {
@@ -408,29 +416,25 @@ func isDBQueryTool(name string) bool {
 }
 
 func (c *mwCall) done(result string, err error) (string, bool) {
-	ms := time.Since(c.start).Milliseconds()
+	pw, _ := c.a.Password(c.m)
 	if err != nil {
-		pw, _ := c.a.Password(c.m)
 		msg := "执行失败：" + c.a.ScrubError(err, pw)
+		auditResult := c.a.secrets.ScrubAuditResult(msg, c.auditSecrets)
+		c.auditCompleted(auditResult, auditResult)
 		if c.auditNote != "" {
 			msg = msg + "（" + c.auditNote + "）"
 		}
-		c.a.Audit(store.AuditEntry{Client: c.client, MW: c.m.Name, Tool: c.tool, Action: c.action, Perm: c.perm, Allowed: true, Result: msg, MS: ms})
 		return msg, true
 	}
-	resMsg := "成功"
-	if c.auditNote != "" {
-		resMsg = "成功（" + c.auditNote + "）"
+	withoutPassword := result
+	if pw != "" {
+		withoutPassword = strings.ReplaceAll(result, pw, vault.Mask)
 	}
-	c.a.Audit(store.AuditEntry{Client: c.client, MW: c.m.Name, Tool: c.tool, Action: c.action, Perm: c.perm, Allowed: true, Result: resMsg, MS: ms})
+	c.auditCompleted("成功", c.a.secrets.ScrubAuditResult(withoutPassword, c.auditSecrets))
 	if isDBQueryTool(c.tool) {
 		return result, false
 	}
-	pw, _ := c.a.Password(c.m)
-	if pw != "" {
-		result = strings.ReplaceAll(result, pw, vault.Mask)
-	}
-	return c.a.secrets.Scrub(result), false
+	return c.a.secrets.Scrub(withoutPassword), false
 }
 
 // callMWTool runs one middleware tool. It returns the text for the agent and whether it is an error.

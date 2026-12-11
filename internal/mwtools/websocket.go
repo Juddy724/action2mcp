@@ -710,21 +710,25 @@ func (a *Service) callWS(ctx context.Context, c *mwCall, args map[string]any) (s
 		timeout = time.Duration(t) * time.Second
 	}
 	vars := wsVars(args, command)
-	text, err := a.execWS(ctx, c.m, vars, timeout)
+	text, err := a.execWS(ctx, c.m, vars, timeout, &c.auditSecrets)
 	return c.done(text, err)
 }
 
-func (a *Service) execWS(ctx context.Context, m *mwconfig.Middleware, vars map[string]string, timeout time.Duration) (string, error) {
+func (a *Service) execWS(ctx context.Context, m *mwconfig.Middleware, vars map[string]string, timeout time.Duration, auditSecrets *[]string) (string, error) {
 	attempt := func() (string, bool, error) {
 		wsURL, msgs, err := renderWS(m, vars)
 		if err != nil {
 			return "", false, err
 		}
 		cookies, _ := a.cookies(wsURL)
-		hdr, _ := execution.CookieHeader(cookies, wsURL)
+		hdr, matched := execution.CookieHeader(cookies, wsURL)
 		h := http.Header{}
 		if hdr != "" {
 			h.Set("Cookie", hdr)
+			execution.RememberSecret(auditSecrets, hdr)
+			for _, cookie := range matched {
+				execution.RememberCookieValue(auditSecrets, cookie.Value)
+			}
 		}
 		cctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()

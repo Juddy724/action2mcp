@@ -261,7 +261,7 @@ async function render(keepPageOnError = false) {
     else if (h === 'settings') await pageSettings(app, epoch);
     else if (h === 'sites') await pageSites(app, epoch);
     else if (h === 'vault') await pageVault(app, epoch);
-    else if (h === 'middleware') await pageMiddleware(app, epoch);
+    else if (h === 'middleware' || h === 'middleware/audit') await pageMiddleware(app, epoch, h === 'middleware/audit');
     else await pageRecordings(app, epoch);
   } catch (e) {
     if (keepPageOnError === true) throw e;
@@ -329,7 +329,7 @@ function updateApprovalBanner() {
   if (countEl) countEl.textContent = `有 ${count} 个调用等待审批`;
   document.title = count ? `(${count}) 待审批 · ${APPROVAL_TITLE}` : APPROVAL_TITLE;
   const navLabel = $('#approval-nav-label');
-  if (navLabel) navLabel.textContent = count ? `审批记录 (${count})` : '审批记录';
+  if (navLabel) navLabel.textContent = count ? `审批中心 (${count})` : '审批中心';
   const badge = $('#approval-pending-badge');
   if (badge) {
     badge.hidden = count === 0;
@@ -701,32 +701,37 @@ async function pageApprovals(app, epoch) {
   syncPendingApprovalsDOM();
 }
 function approvalResultCell(item) {
-  const preview = item.result ? `<pre class="approval-result-preview">${esc(item.result)}</pre>` : '<span class="muted">—</span>';
-  const btn = item.has_full_result ? `<button type="button" class="sm" onclick="viewApprovalResult(${Number(item.id)})">查看全部</button>` : '';
-  return `<td class="approval-wrap approval-result-cell">${preview}${btn}</td>`;
+  const open = item.has_full_result ? `viewApprovalResult(${Number(item.id)})` : '';
+  return `<td class="approval-wrap approval-result-cell">${resultPreviewHTML(item.result, open)}</td>`;
 }
-async function viewApprovalResult(id) {
+function resultPreviewHTML(text, open) {
+  const preview = text ? `<pre class="approval-result-preview">${esc(text)}</pre>` : '<span class="muted">—</span>';
+  const button = open ? `<button type="button" class="sm" onclick="${esc(open)}">查看全部</button>` : '';
+  return preview + button;
+}
+function viewApprovalResult(id) {
+  return viewExecutionResult(`/api/approvals/${encodeURIComponent(id)}/result`);
+}
+async function viewExecutionResult(path) {
   try {
-    const data = await api('POST', `/api/approvals/${encodeURIComponent(id)}/result`, {});
+    const data = await api('POST', path, {});
     const text = data.result || '';
     const note = data.truncated ? '<p class="muted small">结果超过 1MB，已截断保存。</p>' : '';
     openModal(`<div class="approval-result-modal"><h3>执行结果</h3>${note}<div class="row approval-result-actions"><button type="button" class="sm" id="approval-result-copy">复制</button></div><pre class="approval-result-full" id="approval-result-full">${esc(text)}</pre></div>`);
     const copy = $('#approval-result-copy');
-    if (copy) copy.addEventListener('click', copyApprovalResult);
+    if (copy) copy.addEventListener('click', copyExecutionResult);
   } catch (e) {
     toast(e.message || '无法加载执行结果');
   }
 }
-async function copyApprovalResult() {
+async function copyExecutionResult() {
   const node = $('#approval-result-full');
   const text = node ? node.textContent : '';
   try {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
+    try {
       await navigator.clipboard.writeText(text);
-    } else {
-      const ta = document.createElement('textarea');
-      ta.value = text; document.body.appendChild(ta); ta.select();
-      document.execCommand('copy'); ta.remove();
+    } catch {
+      if (!legacyCopyText(text)) throw new Error('Copy failed');
     }
     toast('已复制执行结果');
   } catch {
@@ -2900,24 +2905,33 @@ function mwAddr(m) {
   if (m.type === 'redis' && c.redis_mode && c.redis_mode !== 'standalone') return c.addrs;
   return `${c.host}:${c.port}`;
 }
-async function pageMiddleware(app, epoch) {
-  const [middleware, auditPage] = await Promise.all([
-    api('GET', listURL('/api/middleware', 'middleware')),
-    api('GET', listURL('/api/middleware/audit', 'middleware-audit')),
-  ]);
+async function pageMiddleware(app, epoch, showAudit) {
+  const page = showAudit
+    ? await api('GET', listURL('/api/middleware/audit', 'middleware-audit'))
+    : await api('GET', listURL('/api/middleware', 'middleware'));
   if (epoch !== renderEpoch) return;
-  MW = middleware;
-  const audit = auditPage.items;
-  app.innerHTML = `
-  <div class="page-heading"><h2>中间件管理</h2>
-    <div class="row"><button class="pri" onclick="editMW(0,'mysql')">＋ 数据库</button><button class="pri" onclick="editMW(0,'redis')">＋ Redis</button><button class="pri" onclick="editMW(0,'mq')">＋ 消息队列</button><button class="pri" onclick="editMW(0,'websocket')">＋ WebSocket</button></div>
+  const actions = showAudit
+    ? '<div class="row"><button type="button" onclick="render()">刷新</button><button type="button" class="danger" onclick="clearAudit()">清空</button></div>'
+    : `<div class="row"><button class="pri" onclick="editMW(0,'mysql')">＋ 数据库</button><button class="pri" onclick="editMW(0,'redis')">＋ Redis</button><button class="pri" onclick="editMW(0,'mq')">＋ 消息队列</button><button class="pri" onclick="editMW(0,'websocket')">＋ WebSocket</button></div>`;
+  if (!showAudit) MW = page;
+  app.innerHTML = `<div class="page-heading"><h2>中间件</h2>${actions}</div>
+  <div class="tabs workspace-tabs" role="tablist" aria-label="中间件">
+    <button type="button" role="tab" id="middleware-management-tab" aria-controls="middleware-tab-panel" aria-selected="${!showAudit}" class="${showAudit ? '' : 'on'}" onclick="location.hash='#/middleware'">中间件管理</button>
+    <button type="button" role="tab" id="middleware-audit-tab" aria-controls="middleware-tab-panel" aria-selected="${showAudit}" class="${showAudit ? 'on' : ''}" onclick="location.hash='#/middleware/audit'">操作审计</button>
   </div>
+  <div id="middleware-tab-panel" role="tabpanel" aria-labelledby="${showAudit ? 'middleware-audit-tab' : 'middleware-management-tab'}">
+    ${showAudit ? renderMiddlewareAudit(page) : renderMiddlewareManagement(page)}
+  </div>`;
+  if (showAudit) mountAuditOperationHover(app);
+}
+function renderMiddlewareManagement(page) {
+  return `
   <div class="card">
     <p class="muted small">在这里登记数据库（MySQL / OceanBase）、Redis、消息队列（RocketMQ / Kafka / RabbitMQ）、WebSocket（终端或 SQL 控制台），再把它们加入「流程包」。流程包开启后，AI 会看到 <code>db_query</code>、<code>redis_command</code>、<code>mq_send</code>、<code>pod_read_log</code>、<code>ws_sql_query</code> 等通用工具，
     但<b>只能做你开启了权限的操作</b>，没开启的会收到「无权限」错误。<b>密码加密保存在「配置管理」里，AI 看不到</b>（工具列表、调用结果、错误、日志、导出文件里都不会出现）；连接地址也不会出现在工具说明里。</p>
-    ${MW.items.length === 0 ? '<div class="empty">还没有中间件。点下面的按钮添加第一个。</div>' : `
+    ${page.items.length === 0 ? '<div class="empty">还没有中间件。点上方的按钮添加第一个。</div>' : `
     <div class="table-scroll"><table><thead><tr><th>名称</th><th>类型 / 地址</th><th>权限</th><th>范围 / 限制</th><th>流程包</th><th></th></tr></thead><tbody>
-    ${MW.items.map(m => `<tr>
+    ${page.items.map(m => `<tr>
       <td><b>${esc(m.name)}</b><div class="muted small">${esc(m.config.description || '')}</div></td>
       <td class="mw-addr"><span class="mw-type t-${esc(m.type)}">${esc(m.kind_label)}</span><div class="mono small">${esc(mwAddr(m))}${m.config.database ? ' / ' + esc(m.config.database) : ''}</div>
         <div class="small">${m.type === 'websocket' ? (mwIsSQL(m) ? '<span class="muted">登录中心 Cookie + 已收获的请求头令牌</span>' : '<span class="muted">使用登录中心的 Cookie</span>') : (m.config.password_ref ? (m.password_set ? '🔒 密码已保存' : '<span class="st-bad">密码待填写</span>') : '<span class="muted">无密码</span>')}</div></td>
@@ -2926,16 +2940,82 @@ async function pageMiddleware(app, epoch) {
       <td class="small mw-packs">${m.packs.length ? m.packs.map(esc).join('、') : '<span class="muted">未加入</span>'}</td>
       <td style="text-align:right;white-space:nowrap"><button onclick="testMWSaved(${m.id},this)">测试连接</button> <button onclick="editMW(${m.id})">编辑</button> <button class="danger" onclick="delMW(${m.id})">删除</button></td></tr>`).join('')}
     </tbody></table></div>`}
-    ${listPager('middleware', middleware, '中间件列表')}
-  </div>
-  <div class="card"><div class="row"><h3 class="grow" style="margin:0">操作审计</h3><span class="muted small">AI 对中间件的调用记录，包含被拒绝的调用</span><button onclick="render()">刷新</button><button class="danger" onclick="clearAudit()">清空</button></div>
-    ${audit.length === 0 ? '<div class="empty">还没有调用记录</div>' : `<div class="table-scroll"><table class="audit"><thead><tr><th>时间</th><th>客户端</th><th>中间件</th><th>工具 / 操作</th><th>权限</th><th>结果</th></tr></thead><tbody>
-    ${audit.map(e => `<tr><td class="small mono" style="white-space:nowrap">${esc(e.ts.replace('T', ' ').slice(0, 19))}</td><td class="small">${esc(e.client)}</td><td>${esc(e.mw)}</td>
-      <td><span class="mono small">${esc(e.tool)}</span><div class="mono small muted act">${esc(e.action)}</div></td><td class="small">${esc(e.perm)}</td>
-      <td class="small">${e.allowed && !e.result.startsWith('执行失败') ? '<span class="st-ok">✔ ' + esc(e.result) + '</span>' : '<span class="st-bad">' + (e.allowed ? '' : '✘ ') + esc(e.result) + '</span>'}${e.ms ? ` <span class="muted">${e.ms}ms</span>` : ''}</td></tr>`).join('')}
-    </tbody></table></div>`}
-    ${listPager('middleware-audit', auditPage, '操作审计')}
+    ${listPager('middleware', page, '中间件列表')}
   </div>`;
+}
+function renderMiddlewareAudit(page) {
+  return `<div class="card">
+    <p class="muted small">AI 对中间件的调用记录，包含被拒绝的调用。</p>
+    ${page.items.length === 0 ? '<div class="empty">还没有调用记录</div>' : `<div class="table-scroll"><table class="audit"><thead><tr><th>时间</th><th>客户端</th><th>中间件</th><th>工具 / 操作</th><th>权限</th><th>结果</th></tr></thead><tbody>
+    ${page.items.map(e => `<tr><td class="small mono" style="white-space:nowrap">${esc(e.ts.replace('T', ' ').slice(0, 19))}</td><td class="small">${esc(e.client)}</td><td>${esc(e.mw)}</td>
+      <td><button class="audit-operation" type="button" aria-controls="audit-operation-popover" aria-expanded="false"><span class="audit-tool mono small">${esc(e.tool)}</span><span class="act mono small muted">${esc(e.action)}</span></button></td>
+      <td class="small">${esc(e.perm)}</td>${middlewareAuditResultCell(e)}</tr>`).join('')}
+    </tbody></table></div>`}
+    <div id="audit-operation-popover" class="audit-operation-popover" popover="manual"><pre></pre></div>
+    ${listPager('middleware-audit', page, '操作审计')}
+  </div>`;
+}
+function middlewareAuditResultCell(item) {
+  const succeeded = item.allowed && !item.result.startsWith('执行失败');
+  const status = `<div class="audit-result-status"><span class="${succeeded ? 'st-ok' : 'st-bad'}">${succeeded ? '✔ ' : item.allowed ? '' : '✘ '}${esc(item.result)}</span>${item.ms ? ` <span class="muted">${item.ms}ms</span>` : ''}</div>`;
+  const open = item.has_full_result ? `viewMiddlewareAuditResult(${Number(item.id)})` : '';
+  const result = item.result_preview && (open || item.result_preview !== item.result)
+    ? resultPreviewHTML(item.result_preview, open)
+    : '';
+  return `<td class="small approval-result-cell">${status}${result}</td>`;
+}
+function viewMiddlewareAuditResult(id) {
+  return viewExecutionResult(`/api/middleware/audit/${encodeURIComponent(id)}/result`);
+}
+function mountAuditOperationHover(app) {
+  const popup = $('#audit-operation-popover', app);
+  const text = $('pre', popup);
+  let active = null;
+  let dismissTimer;
+  const hide = () => {
+    clearTimeout(dismissTimer);
+    if (!active) return;
+    if (popup.matches(':popover-open')) popup.hidePopover();
+    active.setAttribute('aria-expanded', 'false');
+    active = null;
+  };
+  const dismiss = () => {
+    clearTimeout(dismissTimer);
+    dismissTimer = setTimeout(hide, 150);
+  };
+  for (const trigger of app.querySelectorAll('.audit-operation')) {
+    const content = [$('.audit-tool', trigger).textContent, $('.act', trigger).textContent].filter(Boolean).join('\n');
+    if (!popup.showPopover) {
+      popup.hidden = true;
+      trigger.title = content;
+      continue;
+    }
+    const show = () => {
+      clearTimeout(dismissTimer);
+      if (active === trigger) return;
+      hide();
+      text.textContent = content;
+      popup.showPopover();
+      const rect = trigger.getBoundingClientRect();
+      const left = Math.max(8, Math.min(rect.left, innerWidth - popup.offsetWidth - 8));
+      const top = rect.bottom + popup.offsetHeight + 16 <= innerHeight
+        ? rect.bottom + 8
+        : Math.max(8, rect.top - popup.offsetHeight - 8);
+      popup.style.left = left + 'px';
+      popup.style.top = top + 'px';
+      active = trigger;
+      trigger.setAttribute('aria-expanded', 'true');
+    };
+    trigger.addEventListener('mouseenter', show);
+    trigger.addEventListener('mouseleave', dismiss);
+    trigger.addEventListener('focus', show);
+    trigger.addEventListener('blur', dismiss);
+    trigger.addEventListener('click', show);
+    trigger.addEventListener('keydown', event => { if (event.key === 'Escape') hide(); });
+  }
+  popup.addEventListener('mouseenter', () => clearTimeout(dismissTimer));
+  popup.addEventListener('mouseleave', dismiss);
+  $('.table-scroll', app)?.addEventListener('scroll', hide, { passive: true });
 }
 function mwScope(m) {
   const c = m.config, p = [];
