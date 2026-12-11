@@ -4,6 +4,7 @@ import (
 	"action2mcp/internal/credential"
 	"action2mcp/internal/mwconfig"
 	"context"
+	"database/sql"
 	"errors"
 	"net/http"
 	"regexp"
@@ -218,6 +219,7 @@ func (a *Server) registerMW(mux *http.ServeMux) {
 		writeJSON(w, 200, map[string]any{"ok": true, "msg": msg, "ms": time.Since(start).Milliseconds()})
 	})
 	mux.HandleFunc("GET /api/middleware/audit", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
 		page, requested, valid := requestedPage(w, r)
 		if !valid {
 			return
@@ -235,6 +237,25 @@ func (a *Server) registerMW(mux *http.ServeMux) {
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 		writeJSON(w, 200, a.store.ListAudit(mw, limit))
 	})
+	mux.Handle("POST /api/middleware/audit/{id}/result", a.approvalOnly(func(w http.ResponseWriter, r *http.Request) {
+		var in struct{}
+		if err := readJSON(r, &in); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		id := pathID(r)
+		full, truncated, err := a.store.AuditResult(id)
+		if errors.Is(err, sql.ErrNoRows) {
+			writeErr(w, 404, errors.New("操作审计记录不存在"))
+			return
+		}
+		if err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, 200, map[string]any{"id": id, "result": full, "truncated": truncated})
+	}))
 	mux.HandleFunc("DELETE /api/middleware/audit", func(w http.ResponseWriter, r *http.Request) {
 		a.store.DB().Exec(`DELETE FROM mw_audit`)
 		writeJSON(w, 200, map[string]any{"ok": true})

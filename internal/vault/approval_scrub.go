@@ -63,6 +63,14 @@ func ScrubResultSnapshot(text string, vault *Vault, values []string) string {
 	return scrubSecretTextMin(text, vault, values, MinSecretScrubLen, MaxResultSnapshotBytes)
 }
 
+// ScrubAuditResult protects the persisted copy without changing the tool reply.
+func (v *Vault) ScrubAuditResult(text string, values []string) string {
+	if len(text) > MaxResultSnapshotBytes {
+		return "结果超过 4 MB 脱敏上限，未保存正文。"
+	}
+	return ScrubResultSnapshot(text, v, values)
+}
+
 func scrubSecretTextMin(text string, vault *Vault, values []string, minLen, maxBytes int) string {
 	if text == "" {
 		return text

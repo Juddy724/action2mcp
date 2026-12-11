@@ -80,4 +80,11 @@ func TestNativeObserverPreservesPermissionAuditAndScrubbing(t *testing.T) {
 	if len(entries) != 3 || !entries[0].Allowed || entries[0].Action != "SELECT * FROM shop.orders" || strings.Contains(entries[0].Result, secret) {
 		t.Fatalf("completion audit changed: %+v", entries)
 	}
+	if entries[0].ResultPreview != "执行失败：driver echoed "+vault.Mask || entries[1].ResultPreview != "value="+vault.Mask {
+		t.Fatalf("native results were not stored as scrubbed audit previews: %+v", entries)
+	}
+	redisAudits := fx.store.ListAudit(rm.Name, 10)
+	if len(redisAudits) != 1 || redisAudits[0].ResultPreview != text {
+		t.Fatalf("Redis audit result did not match its response: %+v", redisAudits)
+	}
 }

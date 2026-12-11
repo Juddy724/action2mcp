@@ -934,18 +934,26 @@ func (a *Engine) Execute(t *Tool, args map[string]any) (*CallResult, error) {
 }
 
 func (a *Engine) Send(p *PreparedCall) (*CallResult, error) {
-	return a.sendPresented(p, nil)
+	return a.sendPresented(p, nil, nil)
 }
 
 // SendWithJSONSnapshot also returns the scrubbed, unabridged JSON when the
 // presentation budget omits part of a complete HTTP response.
 func (a *Engine) SendWithJSONSnapshot(p *PreparedCall) (*CallResult, string, error) {
 	var snapshot string
-	res, err := a.sendPresented(p, &snapshot)
+	res, err := a.sendPresented(p, &snapshot, nil)
 	return res, snapshot, err
 }
 
-func (a *Engine) sendPresented(p *PreparedCall, snapshot *string) (*CallResult, error) {
+// SendWithAuditBody also returns a copy of the body scrubbed with the
+// credentials actually used by the call, including after a login retry.
+func (a *Engine) SendWithAuditBody(p *PreparedCall) (*CallResult, string, error) {
+	var body string
+	res, err := a.sendPresented(p, nil, &body)
+	return res, body, err
+}
+
+func (a *Engine) sendPresented(p *PreparedCall, snapshot, auditBody *string) (*CallResult, error) {
 	secrets := append([]string{}, p.secretValues...)
 	res, err := a.send(p, &secrets)
 	if err != nil {
@@ -967,6 +975,9 @@ func (a *Engine) sendPresented(p *PreparedCall, snapshot *string) (*CallResult, 
 		}
 	} else if !(p.ws && p.wsConfig.SqlGuardEnabled() && res.Outcome == OutcomeSuccess) {
 		res.Body = scrub(res.Body)
+	}
+	if auditBody != nil {
+		*auditBody = a.vault.ScrubAuditResult(res.Body, secrets)
 	}
 	res.ReqBody = a.ScrubApprovalText(res.ReqBody, secrets)
 	res.URL = a.ScrubApprovalText(res.URL, secrets)

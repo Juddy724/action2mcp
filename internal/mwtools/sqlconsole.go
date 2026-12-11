@@ -29,11 +29,14 @@ func formatWSSQLResult(res *execution.CallResult, err error) (string, bool) {
 	if res.Error != "" && res.Outcome != execution.OutcomeSuccess {
 		return "执行失败：" + res.Error, true
 	}
-	text := res.Body
-	if res.Relogged {
-		text = "（登录已过期，已自动重新登录并重试）\n" + text
+	return formatWSSQLBody(res.Body, res.Relogged), false
+}
+
+func formatWSSQLBody(body string, relogged bool) string {
+	if relogged {
+		return "（登录已过期，已自动重新登录并重试）\n" + body
 	}
-	return text, false
+	return body
 }
 
 func walkSQLConsolePlaceholders(m *mwconfig.Middleware, fn func(ref string)) {
@@ -259,7 +262,7 @@ func (a *Service) execWSSQLTool(ctx context.Context, c *mwCall, ds mwconfig.MWDa
 	} else {
 		c.auditNote = "未审批，直接执行"
 	}
-	res, err := a.engine().Send(prepared)
+	res, auditBody, err := a.engine().SendWithAuditBody(prepared)
 	if preRelogged && res != nil && !res.Relogged {
 		res.Relogged = true
 	}
@@ -275,7 +278,8 @@ func (a *Service) execWSSQLTool(ctx context.Context, c *mwCall, ds mwconfig.MWDa
 	if isErr {
 		return c.failed(text)
 	}
-	return c.done(text, nil)
+	c.auditCompleted("成功", prefix+formatWSSQLBody(auditBody, res.Relogged))
+	return text, false
 }
 
 func (a *Service) testWSSQLConsole(ctx context.Context, m *mwconfig.Middleware) (string, error) {
