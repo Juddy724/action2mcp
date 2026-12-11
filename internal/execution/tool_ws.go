@@ -265,20 +265,42 @@ func (a *Engine) sendWSInternal(p *PreparedCall, secrets *[]string, explainOnly 
 	p.wsStats = &stats
 	var lastRelog bool
 	for {
+		targetURL := p.request.URL
+		if resolvedURL, uerr := p.resolveURLRefs(func(ref string) (string, error) {
+			if a.vault == nil {
+				return "", fmt.Errorf("配置项「%s」无法读取", strings.SplitN(ref, ".", 2)[1])
+			}
+			v, err := a.vault.Resolve(ref)
+			if err == nil && v != "" {
+				RememberSecret(secrets, v)
+			}
+			return v, err
+		}); uerr != nil {
+			return nil, uerr
+		} else if resolvedURL != "" {
+			targetURL = resolvedURL
+		}
+		if parsedU, perr := url.Parse(targetURL); perr != nil || parsedU.Hostname() == "" || (strings.ToLower(parsedU.Scheme) != "ws" && strings.ToLower(parsedU.Scheme) != "wss") {
+			return nil, errors.New("最终 WebSocket 地址必须是有效的 ws:// 或 wss:// 地址")
+		}
 		req, err := p.resolve(func(ref string) (string, error) {
-			return a.ResolveWSReference(ref, p.request.URL, secrets)
+			return a.ResolveWSReference(ref, targetURL, secrets)
 		})
 		if err != nil {
 			if budget > 0 && isMissingHeaderErr(err) {
-				if err2 := a.reloginForWS(p, &stats); err2 != nil {
-					return wsResult(p, OutcomeAuthFailed, 0, "", err.Error()+"; "+err2.Error()), nil
+				if err2 := a.reloginForWSURL(targetURL, p, &stats); err2 != nil {
+					res := wsResult(p, OutcomeAuthFailed, 0, "", err.Error()+"; "+err2.Error())
+					res.URL = targetURL
+					return res, nil
 				}
 				budget = 0
 				lastRelog = true
 				continue
 			}
 			if isMissingHeaderErr(err) {
-				return wsResult(p, OutcomeAuthFailed, 0, "", err.Error()), nil
+				res := wsResult(p, OutcomeAuthFailed, 0, "", err.Error())
+				res.URL = targetURL
+				return res, nil
 			}
 			return nil, err
 		}
@@ -288,7 +310,7 @@ func (a *Engine) sendWSInternal(p *PreparedCall, secrets *[]string, explainOnly 
 		// p.resolve already applied to request.Body; reconstruct messages from frozen templates
 		// by applying the same substitutions stored on the prepared call.
 		resolved, err := p.resolveMessages(func(ref string) (string, error) {
-			v, err := a.ResolveWSReference(ref, p.request.URL, secrets)
+			v, err := a.ResolveWSReference(ref, targetURL, secrets)
 			if err == nil {
 				values[ref] = v
 			}
@@ -296,15 +318,19 @@ func (a *Engine) sendWSInternal(p *PreparedCall, secrets *[]string, explainOnly 
 		})
 		if err != nil {
 			if budget > 0 && isMissingHeaderErr(err) {
-				if err2 := a.reloginForWS(p, &stats); err2 != nil {
-					return wsResult(p, OutcomeAuthFailed, 0, "", err.Error()+"; "+err2.Error()), nil
+				if err2 := a.reloginForWSURL(targetURL, p, &stats); err2 != nil {
+					res := wsResult(p, OutcomeAuthFailed, 0, "", err.Error()+"; "+err2.Error())
+					res.URL = targetURL
+					return res, nil
 				}
 				budget = 0
 				lastRelog = true
 				continue
 			}
 			if isMissingHeaderErr(err) {
-				return wsResult(p, OutcomeAuthFailed, 0, "", err.Error()), nil
+				res := wsResult(p, OutcomeAuthFailed, 0, "", err.Error())
+				res.URL = targetURL
+				return res, nil
 			}
 			return nil, err
 		}
@@ -333,8 +359,8 @@ func (a *Engine) sendWSInternal(p *PreparedCall, secrets *[]string, explainOnly 
 		for k, v := range p.previewHeaders(req) { // use resolved headers
 			headers.Set(k, v)
 		}
-		cookies, src := a.cookies(p.request.URL)
-		if ch, matched := CookieHeader(cookies, p.request.URL); ch != "" {
+		cookies, src := a.cookies(targetURL)
+		if ch, matched := CookieHeader(cookies, targetURL); ch != "" {
 			headers.Set("Cookie", ch)
 			for _, c := range matched {
 				*secrets = append(*secrets, c.Value)
@@ -350,10 +376,11 @@ func (a *Engine) sendWSInternal(p *PreparedCall, secrets *[]string, explainOnly 
 			if err != nil {
 				return wsResult(p, OutcomeGuardRejected, 0, "", err.Error()), nil
 			}
-			exRes, authFail, err := a.roundTripWS(p, headers, explainMsg, cfg, timeout, &stats, true, keywords, secrets)
+			exRes, authFail, err := a.roundTripWS(targetURL, p, headers, explainMsg, cfg, timeout, &stats, true, keywords, secrets)
 			if err != nil && budget > 0 && authFail {
-				if err2 := a.reloginForWS(p, &stats); err2 != nil {
+				if err2 := a.reloginForWSURL(targetURL, p, &stats); err2 != nil {
 					res := wsResult(p, OutcomeAuthFailed, 0, "", err.Error()+"; "+err2.Error())
+					res.URL = targetURL
 					res.Relogged = lastRelog
 					return res, nil
 				}
@@ -363,11 +390,13 @@ func (a *Engine) sendWSInternal(p *PreparedCall, secrets *[]string, explainOnly 
 			}
 			if err != nil && authFail {
 				res := wsResult(p, OutcomeAuthFailed, 0, "", err.Error())
+				res.URL = targetURL
 				res.Relogged = lastRelog
 				return res, nil
 			}
 			if err != nil {
 				res := wsResult(p, OutcomeGuardRejected, 0, "", err.Error())
+				res.URL = targetURL
 				res.Relogged = lastRelog
 				return res, nil
 			}
@@ -376,15 +405,17 @@ func (a *Engine) sendWSInternal(p *PreparedCall, secrets *[]string, explainOnly 
 		}
 		if explainOnly {
 			res := wsResult(p, OutcomeSuccess, 200, "", "")
+			res.URL = targetURL
 			res.Relogged = lastRelog
 			res.CredSource = src
 			return res, nil
 		}
 
-		biz, authFail, err := a.roundTripWS(p, headers, messages[0], cfg, timeout, &stats, false, keywords, secrets)
+		biz, authFail, err := a.roundTripWS(targetURL, p, headers, messages[0], cfg, timeout, &stats, false, keywords, secrets)
 		if err != nil && budget > 0 && authFail && (stats.writes == 0 || cfg.SqlGuardEnabled()) {
-			if err2 := a.reloginForWS(p, &stats); err2 != nil {
+			if err2 := a.reloginForWSURL(targetURL, p, &stats); err2 != nil {
 				res := wsResult(p, OutcomeAuthFailed, 0, "", err.Error()+"; "+err2.Error())
+				res.URL = targetURL
 				res.Relogged = lastRelog
 				return res, nil
 			}
@@ -393,6 +424,7 @@ func (a *Engine) sendWSInternal(p *PreparedCall, secrets *[]string, explainOnly 
 			continue
 		}
 		if biz != nil {
+			biz.URL = targetURL
 			biz.Relogged = lastRelog
 			biz.CredSource = src
 		}
@@ -404,6 +436,33 @@ func (a *Engine) sendWSInternal(p *PreparedCall, secrets *[]string, explainOnly 
 		}
 		return biz, nil
 	}
+}
+
+func (p *PreparedCall) resolveURLRefs(resolve func(string) (string, error)) (string, error) {
+	if len(p.subs) == 0 || p.request.URL == "" {
+		return p.request.URL, nil
+	}
+	pairs := []string{}
+	values := map[string]string{}
+	for _, sub := range p.subs {
+		if !credential.IsRefName(sub.ref) || !strings.Contains(p.request.URL, sub.token) {
+			continue
+		}
+		value, ok := values[sub.ref]
+		if !ok {
+			var err error
+			value, err = resolve(sub.ref)
+			if err != nil {
+				return "", err
+			}
+			values[sub.ref] = value
+		}
+		pairs = append(pairs, sub.token, sub.encoding.encode(value))
+	}
+	if len(pairs) == 0 {
+		return p.request.URL, nil
+	}
+	return strings.NewReplacer(pairs...).Replace(p.request.URL), nil
 }
 
 func (p *PreparedCall) previewHeaders(r domain.RequestPreview) map[string]string {
@@ -537,8 +596,12 @@ func (a *Engine) ResolveWSReference(ref, rawURL string, secrets *[]string) (stri
 }
 
 func (a *Engine) reloginForWS(p *PreparedCall, stats *wsSessionStats) error {
+	return a.reloginForWSURL(p.request.URL, p, stats)
+}
+
+func (a *Engine) reloginForWSURL(targetURL string, p *PreparedCall, stats *wsSessionStats) error {
 	stats.relogins++
-	waitHeaders, err := a.sessions.ReloginWS(p.request.URL)
+	waitHeaders, err := a.sessions.ReloginWS(targetURL)
 	if err != nil {
 		return err
 	}
@@ -556,7 +619,7 @@ func (a *Engine) reloginForWS(p *PreparedCall, stats *wsSessionStats) error {
 			if !ok {
 				continue
 			}
-			if _, err := a.header(p.request.URL, name); err != nil {
+			if _, err := a.header(targetURL, name); err != nil {
 				missing = true
 				break
 			}
@@ -577,11 +640,11 @@ func wsResult(p *PreparedCall, outcome string, status int, body, errText string)
 	return res
 }
 
-func (a *Engine) roundTripWS(p *PreparedCall, headers http.Header, message string, cfg ToolConfig, timeout time.Duration, stats *wsSessionStats, explain bool, keywords []string, secrets *[]string) (*CallResult, bool, error) {
+func (a *Engine) roundTripWS(targetURL string, p *PreparedCall, headers http.Header, message string, cfg ToolConfig, timeout time.Duration, stats *wsSessionStats, explain bool, keywords []string, secrets *[]string) (*CallResult, bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	stats.dials++
-	conn, resp, err := a.DialWS(ctx, p.request.URL, headers)
+	conn, resp, err := a.DialWS(ctx, targetURL, headers)
 	if err != nil {
 		auth := false
 		if resp != nil && (resp.StatusCode == 401 || resp.StatusCode == 403) {

@@ -22,7 +22,7 @@ func TestFeaturePackageDependencyDirection(t *testing.T) {
 		"domain":     {},
 		"mwconfig":   {"credential": true, "domain": true, "execution": true},
 		"store":      {"approval": true, "domain": true, "execution": true, "mwconfig": true, "recording": true, "site": true},
-		"browser":    {"cdp": true, "domain": true, "execution": true, "recording": true, "site": true},
+		"browser":    {"cdp": true, "credential": true, "domain": true, "execution": true, "recording": true, "site": true},
 		"login":      {"browser": true, "credential": true, "execution": true, "site": true, "vault": true},
 		"approval":   {"domain": true, "vault": true},
 		"result":     {"domain": true, "htmlmd": true},

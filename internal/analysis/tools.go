@@ -2482,7 +2482,7 @@ func (a *Service) recSaveTool(mc *mcp.Call, args map[string]any) (string, bool) 
 		}
 		created = true
 	}
-	if a.store.EnsureSite(t.URL) == nil {
+	if credential.Origin(t.URL) != "" && a.store.EnsureSite(t.URL) == nil {
 		return "创建工具所属站点失败。", true
 	}
 	if err := a.store.SaveToolInPack(t, p.ID); err != nil {

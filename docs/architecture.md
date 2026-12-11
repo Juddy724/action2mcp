@@ -49,7 +49,7 @@ catalog   -> analysis, execution, mcp, site
 transfer  -> credential, domain, execution, mwconfig, site, store, vault
 store     -> approval, domain, execution, mwconfig, recording, site
 mwconfig  -> credential, domain, execution
-browser   -> cdp, domain, execution, recording, site
+browser   -> cdp, credential, domain, execution, recording, site
 login     -> browser, credential, execution, site, vault
 approval  -> domain, vault (argument-size limit only; no Vault instance)
 execution -> credential, domain, vault, recording, result, htmlmd, sqlguard

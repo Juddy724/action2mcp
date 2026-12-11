@@ -7,12 +7,14 @@ import (
 	"action2mcp/internal/mcp"
 	"action2mcp/internal/site"
 	"errors"
+	"fmt"
 	"strings"
 )
 
 type Repository interface {
 	SaveTool(t *execution.Tool) error
 	EnsureSite(rawURL string) *site.Site
+	GetEnvServiceByName(name string) (*execution.EnvService, error)
 }
 
 type Secrets interface {
@@ -61,6 +63,13 @@ func (a *Service) Persist(t *execution.Tool) error {
 		return err
 	}
 	a.repo.EnsureSite(t.URL)
+	if envSvc := strings.TrimSpace(t.Config.EnvService); envSvc != "" {
+		if sv, err := a.repo.GetEnvServiceByName(envSvc); err == nil && sv != nil {
+			for _, e := range sv.Envs {
+				a.repo.EnsureSite(e.BaseURL)
+			}
+		}
+	}
 	a.toolsChanged()
 	return nil
 }
@@ -79,6 +88,21 @@ func (a *Service) Validate(t *execution.Tool) error {
 		_, n, _ := strings.Cut(ref, ".")
 		if _, ok := a.secrets.Lookup(n); !ok {
 			return errors.New("模板引用了不存在的配置项 " + n + "，请先在「配置管理」中添加")
+		}
+	}
+	if envSvc := strings.TrimSpace(t.Config.EnvService); envSvc != "" {
+		if execution.IsFlowMethod(t.Method) {
+			return errors.New("自定义流程工具不支持直接绑定服务环境")
+		}
+		sv, err := a.repo.GetEnvServiceByName(envSvc)
+		if err != nil || sv == nil {
+			return fmt.Errorf("服务环境「%s」不存在，请先在「配置管理 → 服务环境」中创建", envSvc)
+		}
+		envParam := t.EffectiveEnvParam()
+		for _, p := range t.Params {
+			if p.Name == envParam {
+				return fmt.Errorf("环境参数名 %q 与工具已有参数重名，请修改「环境参数名」（如 target_env）", envParam)
+			}
 		}
 	}
 	return nil

@@ -1,6 +1,7 @@
 package browser
 
 import (
+	"action2mcp/internal/credential"
 	"action2mcp/internal/execution"
 	"errors"
 	"fmt"
@@ -26,8 +27,8 @@ func (a *Manager) StartRecording(name, startURL string) (int64, error) {
 		name = "录制 " + time.Now().Format("01-02 15:04")
 	}
 	startURL = strings.TrimSpace(startURL)
-	if startURL != "" && !strings.Contains(startURL, "://") {
-		startURL = "https://" + startURL
+	if startURL != "" {
+		startURL = credential.ApplyDefaultScheme(startURL)
 	}
 	if startURL != "" {
 		if _, err := url.Parse(startURL); err != nil {

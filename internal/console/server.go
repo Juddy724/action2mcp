@@ -2,6 +2,7 @@ package console
 
 import (
 	"action2mcp/internal/analysis"
+	"action2mcp/internal/credential"
 	"action2mcp/internal/execution"
 	"action2mcp/internal/flow"
 	"action2mcp/internal/mcp"
@@ -302,7 +303,13 @@ func (a *Server) Handler() http.Handler {
 			writeErr(w, 404, errors.New("工具不存在"))
 			return
 		}
-		writeJSON(w, 200, map[string]any{"tool": t, "input_schema": t.InputSchema()})
+		resp := map[string]any{"tool": t, "input_schema": a.engine().McpInputSchema(t)}
+		if envSvc := strings.TrimSpace(t.Config.EnvService); envSvc != "" {
+			if sv, err := a.store.GetEnvServiceByName(envSvc); err == nil && sv != nil {
+				resp["env_service"] = sv
+			}
+		}
+		writeJSON(w, 200, resp)
 	})
 	mux.HandleFunc("GET /api/tools/{id}/sample-output", func(w http.ResponseWriter, r *http.Request) {
 		t, err := a.store.GetTool(pathID(r))
@@ -512,8 +519,8 @@ func (a *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/browser/open", func(w http.ResponseWriter, r *http.Request) {
 		var in struct{ URL string }
 		readJSON(r, &in)
-		if in.URL != "" && !strings.Contains(in.URL, "://") {
-			in.URL = "https://" + in.URL
+		if in.URL != "" {
+			in.URL = credential.ApplyDefaultScheme(in.URL)
 		}
 		if err := a.browser().OpenBrowser(in.URL); err != nil {
 			writeErr(w, 500, err)
@@ -562,6 +569,7 @@ func (a *Server) Handler() http.Handler {
 
 	a.registerV2(mux)
 	a.registerMW(mux)
+	a.registerEnvServices(mux)
 
 	// MCP
 	mux.HandleFunc("POST /mcp", a.mcpServer().ServeHTTP)
@@ -644,6 +652,19 @@ func (a *Server) buildRequestDraft(q *recording.Request, params []execution.Cand
 		t.Title = rec.Name
 	}
 	t.SourceReqID = q.ID
+	if !execution.IsFlowMethod(t.Method) {
+		if svcs, err := a.store.ListEnvServices(); err == nil && len(svcs) > 0 {
+			if sv, _ := execution.MatchEnvService(svcs, q.URL); sv != nil {
+				t.Config.EnvService = sv.Name
+				for _, p := range t.Params {
+					if p.Name == execution.DefaultEnvParamName {
+						t.Config.EnvParam = "target_env"
+						break
+					}
+				}
+			}
+		}
+	}
 	return t, nil
 }
 

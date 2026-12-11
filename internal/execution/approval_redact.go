@@ -6,6 +6,7 @@ import (
 	"action2mcp/internal/vault"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/url"
 	"regexp"
 	"strings"
@@ -167,6 +168,9 @@ func (a *Engine) ApprovalArgs(t *Tool, args map[string]any, _ []string) map[stri
 }
 
 func (a *Engine) ApprovalSecretValues(t *Tool, args map[string]any) []string {
+	if t == nil {
+		return nil
+	}
 	analysis := analyzeApprovalTemplate(t)
 	argAnalysis := &approvalTemplateAnalysis{params: map[string]bool{}}
 	params := map[string]domain.Param{}
@@ -195,6 +199,56 @@ func (a *Engine) McpToolSecrets(t *Tool) []string {
 
 func (a *Engine) McpInputSchema(t *Tool) map[string]any {
 	schema := t.InputSchema()
+	if a != nil && a.envService != nil && t != nil && !IsFlowMethod(t.Method) && strings.TrimSpace(t.Config.EnvService) != "" {
+		if svc := a.envService(t.Config.EnvService); svc != nil && len(svc.Envs) > 0 {
+			envParam := t.EffectiveEnvParam()
+			props, _ := schema["properties"].(map[string]any)
+			if props == nil {
+				props = map[string]any{}
+				schema["properties"] = props
+			}
+			if _, exists := props[envParam]; !exists {
+				enumKeys := make([]string, 0, len(svc.Envs))
+				labels := make([]string, 0, len(svc.Envs))
+				for _, e := range svc.Envs {
+					enumKeys = append(enumKeys, e.Key)
+					if e.Label != "" && e.Label != e.Key {
+						labels = append(labels, e.Key+"（"+e.Label+"）")
+					} else {
+						labels = append(labels, e.Key)
+					}
+				}
+				desc := fmt.Sprintf("目标服务环境（%s）：%s", svc.Name, strings.Join(labels, "、"))
+				if svc.Description != "" {
+					desc = fmt.Sprintf("目标服务环境（%s - %s）：%s", svc.Name, svc.Description, strings.Join(labels, "、"))
+				}
+				prop := map[string]any{
+					"type":        "string",
+					"enum":        enumKeys,
+					"description": desc,
+				}
+				if !svc.EnvRequired {
+					if def := svc.EffectiveDefaultEnv(); def != "" {
+						prop["default"] = def
+					}
+				}
+				props[envParam] = prop
+				if svc.EnvRequired {
+					req, _ := schema["required"].([]string)
+					hasReq := false
+					for _, r := range req {
+						if r == envParam {
+							hasReq = true
+							break
+						}
+					}
+					if !hasReq {
+						schema["required"] = append(req, envParam)
+					}
+				}
+			}
+		}
+	}
 	if t != nil && t.Approval == "always" {
 		props, _ := schema["properties"].(map[string]any)
 		if props == nil {
@@ -241,6 +295,35 @@ func (a *Engine) ApprovalParams(t *Tool, args map[string]any, secrets []string) 
 			p.Description = RemovedSecretDescription
 		} else {
 			p.Default = a.ScrubApprovalText(p.Default, secrets)
+		}
+	}
+	if a != nil && a.envService != nil && t != nil && !IsFlowMethod(t.Method) && strings.TrimSpace(t.Config.EnvService) != "" {
+		if svc := a.envService(t.Config.EnvService); svc != nil && len(svc.Envs) > 0 {
+			envParam := t.EffectiveEnvParam()
+			has := false
+			for _, p := range params {
+				if p.Name == envParam {
+					has = true
+					break
+				}
+			}
+			if !has {
+				labels := make([]string, 0, len(svc.Envs))
+				for _, e := range svc.Envs {
+					if e.Label != "" && e.Label != e.Key {
+						labels = append(labels, e.Key+"("+e.Label+")")
+					} else {
+						labels = append(labels, e.Key)
+					}
+				}
+				params = append(params, domain.Param{
+					Name:        envParam,
+					Type:        "string",
+					Required:    svc.EnvRequired,
+					Default:     a.ScrubApprovalText(svc.EffectiveDefaultEnv(), secrets),
+					Description: a.ScrubApprovalText(fmt.Sprintf("目标环境（%s）：可选 %s", svc.Name, strings.Join(labels, " / ")), secrets),
+				})
+			}
 		}
 	}
 	return params

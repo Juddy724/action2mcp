@@ -30,7 +30,7 @@ func truncate(s string, n int) string {
 // Independent schema/limit expectations: repository internals stay private and
 // an unintended schema-version bump fails these integration tests.
 const (
-	wantSchemaUserVersion = 12
+	wantSchemaUserVersion = 13
 	packGuideLimitBytes   = 8 * 1024
 )
 

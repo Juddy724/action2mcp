@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -16,6 +17,7 @@ import (
 
 // Encodings describe template locations, never text supplied by the caller.
 type credentialEncoding struct {
+	path       bool
 	query      bool
 	jsonLayers int
 	escapeHTML bool
@@ -48,6 +50,9 @@ func renderValue(vals map[string]any, name string, d *deferredCredentials, enc c
 }
 
 func (e credentialEncoding) encode(value string) string {
+	if e.path {
+		return url.PathEscape(value)
+	}
 	if e.query {
 		return url.QueryEscape(value)
 	}
@@ -75,7 +80,8 @@ type PreparedCall struct {
 	wsMessages   []string
 	wsSQL        string
 	wsConfig     ToolConfig
-	presentCfg   ToolConfig // result_format / selector / detect_failure snapshot (HTTP and WS)
+	presentCfg        ToolConfig // result_format / selector / detect_failure snapshot (HTTP and WS)
+	hasVaultPrefixURL bool
 	configErr         error
 	wsStats           *wsSessionStats
 	explainVerifiedFP string
@@ -95,7 +101,7 @@ func (p *PreparedCall) fingerprint() string {
 	locations := []string{}
 	for i, sub := range p.subs {
 		pairs = append(pairs, sub.token, fmt.Sprintf("A2MCREDENTIAL%dEND", i))
-		locations = append(locations, fmt.Sprintf("%s:%t:%d:%t", sub.ref, sub.encoding.query, sub.encoding.jsonLayers, sub.encoding.escapeHTML))
+		locations = append(locations, fmt.Sprintf("%s:%t:%t:%d:%t", sub.ref, sub.encoding.path, sub.encoding.query, sub.encoding.jsonLayers, sub.encoding.escapeHTML))
 	}
 	replacer := strings.NewReplacer(pairs...)
 	r := replaceRequest(p.request, replacer.Replace)
@@ -142,6 +148,11 @@ func (a *Engine) Prepare(t *Tool, args map[string]any) (*PreparedCall, error) {
 		}
 		t = tool
 	}
+	resolvedTool, _, err := a.resolveToolEnv(t, args)
+	if err != nil {
+		return nil, errors.New(a.ScrubApprovalText(err.Error(), a.ApprovalSecretValues(t, args)))
+	}
+	t = resolvedTool
 	analysis := analyzeApprovalTemplate(t)
 	secrets := a.ApprovalSecretValues(t, args)
 	at := time.Now()
@@ -166,7 +177,7 @@ func (a *Engine) Prepare(t *Tool, args map[string]any) (*PreparedCall, error) {
 			body = string(b)
 		}
 	}
-	p := &PreparedCall{request: domain.RequestPreview{Method: method, URL: u, Headers: headers, Body: body}, subs: d.subs, credHeaders: append([]string(nil), t.CredHeaders...), presentCfg: presentationFields(t.Config)}
+	p := &PreparedCall{request: domain.RequestPreview{Method: method, URL: u, Headers: headers, Body: body}, subs: d.subs, credHeaders: append([]string(nil), t.CredHeaders...), presentCfg: presentationFields(t.Config), hasVaultPrefixURL: hasVaultConfigPrefix(t.URL)}
 	if err := a.freezeWSCall(t, vals, d, p); err != nil {
 		return nil, fmt.Errorf("%s", a.ScrubApprovalText(err.Error(), secrets))
 	}

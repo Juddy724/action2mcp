@@ -3,6 +3,7 @@ package catalog
 import (
 	"action2mcp/internal/execution"
 	"action2mcp/internal/site"
+	"database/sql"
 	"strings"
 	"testing"
 )
@@ -10,6 +11,7 @@ import (
 type memoryRepository struct {
 	saved []*execution.Tool
 	sites []string
+	envs  map[string]*execution.EnvService
 }
 
 func (m *memoryRepository) SaveTool(t *execution.Tool) error {
@@ -19,6 +21,12 @@ func (m *memoryRepository) SaveTool(t *execution.Tool) error {
 func (m *memoryRepository) EnsureSite(raw string) *site.Site {
 	m.sites = append(m.sites, raw)
 	return nil
+}
+func (m *memoryRepository) GetEnvServiceByName(name string) (*execution.EnvService, error) {
+	if sv, ok := m.envs[name]; ok {
+		return sv, nil
+	}
+	return nil, sql.ErrNoRows
 }
 
 type fakeSecrets map[string]string

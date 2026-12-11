@@ -19,6 +19,28 @@ function closeModal() { $('#modal').classList.add('hidden'); $('#modal-body').in
 function methodBadge(m) { return `<span class="badge m-${esc(m)}">${esc(m)}</span>`; }
 function shortURL(u) { try { const x = new URL(u); return x.pathname + x.search; } catch { return u; } }
 function hostOf(u) { try { return new URL(u).host; } catch { return ''; } }
+function applyDefaultScheme(raw) {
+  const s = String(raw || '').trim();
+  if (!s || s.includes('://')) return s;
+  const auth = s.split(/[/?#]/)[0];
+  let scheme = 'https://';
+  try {
+    const u = new URL('http://' + auth);
+    const h = (u.hostname || '').replace(/\.$/, '').toLowerCase();
+    const port = u.port || '';
+    const isLocal = h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local');
+    const m4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    let isPrivIP = false;
+    if (m4) {
+      const [a, b] = [Number(m4[1]), Number(m4[2])];
+      isPrivIP = a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254);
+    } else if (h === '[::1]' || h === '::1') {
+      isPrivIP = true;
+    }
+    if (isLocal || isPrivIP || (port && port !== '443')) scheme = 'http://';
+  } catch {}
+  return scheme + s;
+}
 function fmtSize(n) { if (!n) return '-'; if (n < 1024) return n + ' B'; return (n / 1024).toFixed(1) + ' KB'; }
 function pretty(s) { if (!s) return ''; try { return JSON.stringify(JSON.parse(s), null, 2); } catch { return s; } }
 
@@ -564,7 +586,7 @@ async function pageRecordings(app) {
         <p class="muted small">在弹出的专用浏览器窗口里操作。结束方式任选：点页面右下角「结束录制」、点这里的按钮、命令行执行 <code>a2m stop</code>，或直接关闭浏览器窗口。</p>`
     : `<div class="hero">
         <label>录制名称（就是这项业务操作叫什么）<input id="rec-name" placeholder="例如：查询客户" onkeydown="if(event.key==='Enter')startRec()"></label>
-        <label class="grow">起始网址（可选）<input id="rec-url" style="width:100%" placeholder="https://crm.example.com" value="${esc(last)}" onkeydown="if(event.key==='Enter')startRec()"></label>
+        <label class="grow">起始网址（可选）<input id="rec-url" style="width:100%" placeholder="http://10.0.1.5:8080 或 https://crm.example.com" value="${esc(last)}" onkeydown="if(event.key==='Enter')startRec()"></label>
         <button id="rec-btn" class="rec big" onclick="startRec()">● 开始录制</button>
       </div>
       <p class="muted small" style="margin-bottom:0">点击后会打开一个专用的浏览器窗口（登录一次以后会记住）。也可以在命令行执行：<code>a2m rec 查询客户 https://crm.example.com</code>　·　只想登录不录制？<a href="javascript:openLogin()">打开浏览器登录</a></p>`}
@@ -759,22 +781,34 @@ function reqTab(btn) {
 }
 
 // ---------- tool editor ----------
-let EDIT = null; // {tool, candidates, reqId}
+let EDIT = null; // {tool, candidates, reqId, packs, packSel, envServices}
 async function openToolEditorFromReq() {
   const d = CUR_REQ;
   const cands = (d.candidates || []).map(c => ({ ...c, on: c.suggest }));
-  EDIT = { reqId: d.request.id, candidates: cands, tool: null };
-  await redraft();
-  const packs = await api('GET', '/api/packs');
+  EDIT = { reqId: d.request.id, candidates: cands, tool: null, envServices: [] };
+  const [_, packs, envSvcs] = await Promise.all([
+    redraft(),
+    api('GET', '/api/packs'),
+    api('GET', '/api/env-services').catch(() => []),
+  ]);
   // pre-select the pack(s) the user put the previous recorded tool into (nothing on first use)
   let last = []; try { last = JSON.parse(localStorage.getItem('a2m_last_packs') || '[]'); } catch (e) { }
   EDIT.packs = packs; EDIT.packSel = new Set(packs.filter(p => last.includes(p.id)).map(p => p.id));
+  EDIT.envServices = envSvcs || [];
   drawEditor();
 }
 async function redraft() {
   const params = EDIT.candidates.filter(c => c.on);
   const t = await api('POST', `/api/requests/${EDIT.reqId}/draft`, { params });
-  if (EDIT.tool) { t.name = EDIT.tool.name || t.name; t.title = EDIT.tool.title || t.title; t.description = EDIT.tool.description || ''; t.method = EDIT.tool.method; t.approval = EDIT.tool.approval; }
+  if (EDIT.tool) {
+    t.name = EDIT.tool.name || t.name; t.title = EDIT.tool.title || t.title; t.description = EDIT.tool.description || '';
+    t.method = EDIT.tool.method; t.approval = EDIT.tool.approval;
+    if (EDIT.tool.config) {
+      t.config = t.config || {};
+      if (EDIT.tool.config.env_service !== undefined) t.config.env_service = EDIT.tool.config.env_service;
+      if (EDIT.tool.config.env_param !== undefined) t.config.env_param = EDIT.tool.config.env_param;
+    }
+  }
   EDIT.tool = t;
 }
 async function toggleCand(i, on) { EDIT.candidates[i].on = on; collectEditor(); await redraft(); drawEditor(); }
@@ -806,12 +840,99 @@ async function saveLoginReq(id) {
   } catch (e) { toast('保存失败：' + e.message, 5000); }
 }
 async function editTool(id) {
-  const [d, packs] = await Promise.all([api('GET', '/api/tools/' + id), api('GET', '/api/packs')]);
+  const [d, packs, envSvcs] = await Promise.all([
+    api('GET', '/api/tools/' + id),
+    api('GET', '/api/packs'),
+    api('GET', '/api/env-services').catch(() => []),
+  ]);
   if (String(d.tool.method || '').toUpperCase() === 'FLOW') {
     return openCustomToolEditor(null, id, d.tool, packs);
   }
-  EDIT = { tool: d.tool, candidates: null, packs, packSel: new Set(packs.filter(p => p.tool_ids.includes(id)).map(p => p.id)) };
+  EDIT = { tool: d.tool, candidates: null, packs, packSel: new Set(packs.filter(p => p.tool_ids.includes(id)).map(p => p.id)), envServices: envSvcs || [] };
   drawEditor();
+}
+function splitToolURLForPreview(raw) {
+  const s = String(raw || '').trim();
+  const idx = s.indexOf('://');
+  if (idx <= 0) return null;
+  const scheme = s.slice(0, idx).toLowerCase();
+  const rest = s.slice(idx + 3);
+  const pos = rest.search(/[/?#]/);
+  const auth = pos < 0 ? rest : rest.slice(0, pos);
+  const tail = pos < 0 ? '' : rest.slice(pos);
+  try {
+    const u = new URL((scheme === 'wss' ? 'https' : scheme === 'ws' ? 'http' : scheme) + '://' + auth);
+    return { scheme, origin: u.origin, tail };
+  } catch { return null; }
+}
+function adaptPreviewBaseScheme(baseURL, isWS) {
+  const idx = baseURL.indexOf('://');
+  if (idx <= 0) return baseURL;
+  let scheme = baseURL.slice(0, idx).toLowerCase();
+  const rest = baseURL.slice(idx + 3);
+  if (isWS) {
+    if (scheme === 'http') scheme = 'ws';
+    else if (scheme === 'https') scheme = 'wss';
+  } else {
+    if (scheme === 'ws') scheme = 'http';
+    else if (scheme === 'wss') scheme = 'https';
+  }
+  return scheme + '://' + rest;
+}
+function previewRewriteURL(toolURL, method, svc, targetEntry) {
+  const isWS = String(method || '').toUpperCase() === 'WS';
+  const parsed = splitToolURLForPreview(toolURL);
+  if (!parsed) return '';
+  let bestLen = -1;
+  for (const e of (svc.envs || [])) {
+    const cand = splitToolURLForPreview(adaptPreviewBaseScheme(e.base_url, isWS));
+    if (!cand || cand.origin !== parsed.origin) continue;
+    const p = cand.tail;
+    const ok = !p || parsed.tail === p || parsed.tail.startsWith(p + '/') || parsed.tail.startsWith(p + '?') || parsed.tail.startsWith(p + '#');
+    if (ok && p.length > bestLen) bestLen = p.length;
+  }
+  const suffix = bestLen > 0 ? parsed.tail.slice(bestLen) : parsed.tail;
+  const targetBase = adaptPreviewBaseScheme(targetEntry.base_url, isWS).replace(/\/+$/, '');
+  const targetParsed = splitToolURLForPreview(targetBase);
+  const hasBasePath = targetParsed && targetParsed.tail;
+  if (!suffix) return hasBasePath ? targetBase : targetBase + '/';
+  if (suffix.startsWith('?') || suffix.startsWith('#')) return (hasBasePath ? targetBase : targetBase + '/') + suffix;
+  return targetBase + (suffix.startsWith('/') ? suffix : '/' + suffix);
+}
+function toolEnvChanged() {
+  const sel = $('#t-env-svc');
+  const paramEl = $('#t-env-param');
+  if (paramEl && sel) paramEl.style.display = sel.value ? '' : 'none';
+  renderToolEnvPreview();
+}
+function renderToolEnvPreview() {
+  const box = $('#t-env-preview');
+  const sel = $('#t-env-svc');
+  if (!box || !sel) return;
+  const svcName = sel.value.trim();
+  if (!svcName) {
+    box.innerHTML = '<div class="muted small">不绑定则每次都请求上方固定地址；支持同时使用 <code>http://</code> 与 <code>https://</code>，也支持用 <code>{{cfg.配置名}}/路径</code> 作为可变地址开头。</div>';
+    return;
+  }
+  const svc = (EDIT && EDIT.envServices || []).find(x => x.name === svcName);
+  const curURL = ($('#t-url') && $('#t-url').value || '').trim();
+  const curMethod = $('#t-method') ? $('#t-method').value : 'GET';
+  const envParam = ($('#t-env-param') && $('#t-env-param').value.trim()) || 'env';
+  const params = (EDIT && EDIT.tool && EDIT.tool.params) || [];
+  const conflict = params.some(p => p.name === envParam);
+  if (!svc) {
+    box.innerHTML = `<div class="notice small" style="margin-top:6px">未找到服务环境「${esc(svcName)}」，请先在「配置管理 → 服务环境」中创建或重新选择。</div>`;
+    return;
+  }
+  const rows = (svc.envs || []).map(e => {
+    const resolved = previewRewriteURL(curURL, curMethod, svc, e);
+    const isDef = !svc.env_required && svc.default_env === e.key;
+    return `<div><span class="env-tag">${esc(e.key)}${e.label ? ' · ' + esc(e.label) : ''}${isDef ? ' ★默认' : ''}</span> <code class="small">${esc(resolved || e.base_url)}</code></div>`;
+  }).join('');
+  box.innerHTML = `${conflict ? `<div class="notice small" style="margin-top:6px">提示：当前工具已有同名参数 <code>${esc(envParam)}</code>，请修改右侧「环境参数名」（如 <code>target_env</code>）。</div>` : ''}
+    ${/^\{\{\s*cfg\./.test(curURL) ? '<div class="notice small" style="margin-top:6px">提示：绑定服务环境时，上方请求地址需保留完整的基准 URL（如 https://... 或 http://...），不要写 {{cfg.*}} 前缀。</div>' : ''}
+    <div class="env-preview-list">${rows}</div>
+    <div class="muted small" style="margin-top:4px">AI 调用时会看到枚举参数 <code>${esc(envParam)}</code>（${svc.env_required ? '必填' : '默认 ' + esc(svc.default_env || (svc.envs[0] && svc.envs[0].key) || '')}），真实 URL 仅在本机映射。</div>`;
 }
 function drawEditor() {
   const t = EDIT.tool;
@@ -829,7 +950,18 @@ function drawEditor() {
     <label>工具标识 *</label><input id="t-name" class="mono" value="${esc(t.name)}" placeholder="search_customer（英文、数字、下划线）">
     <label>显示名称</label><input id="t-title" value="${esc(t.title)}" placeholder="查询客户">
     <label>用途说明</label><input id="t-desc" value="${esc(t.description)}" placeholder="告诉 AI 什么时候用它，例如：按关键字查询 CRM 客户，返回客户列表">
-    <label>请求</label><div class="row"><select id="t-method" onchange="toolMethodChanged()">${['GET','HEAD','POST','PUT','PATCH','DELETE','WS'].map(m => `<option ${m === t.method ? 'selected' : ''}>${m}</option>`).join('')}</select><input id="t-url" class="grow mono" value="${esc(t.url)}"></div>
+    <label>请求</label><div class="row"><select id="t-method" onchange="toolMethodChanged()">${['GET','HEAD','POST','PUT','PATCH','DELETE','WS'].map(m => `<option ${m === t.method ? 'selected' : ''}>${m}</option>`).join('')}</select><input id="t-url" class="grow mono" value="${esc(t.url)}" oninput="renderToolEnvPreview()"></div>
+    <label for="t-env-svc">服务环境</label><div>
+      <div class="row">
+        <select id="t-env-svc" onchange="toolEnvChanged()">
+          <option value="">（不绑定，始终请求上方固定地址）</option>
+          ${(EDIT.envServices || []).map(sv => `<option value="${esc(sv.name)}" ${(t.config && t.config.env_service) === sv.name ? 'selected' : ''}>${esc(sv.name)}（${(sv.envs || []).map(e => e.key).join(' / ')}）</option>`).join('')}
+        </select>
+        <input id="t-env-param" class="mono" style="width:150px;${(t.config && t.config.env_service) ? '' : 'display:none'}" value="${esc((t.config && t.config.env_param) || '')}" placeholder="参数名，默认 env" oninput="renderToolEnvPreview()" title="暴露给 AI 的环境参数名（默认为 env）">
+        <button type="button" class="sm" onclick="goToEnvServices()">管理服务环境</button>
+      </div>
+      <div id="t-env-preview"></div>
+    </div>
     <label for="t-approval">审批模式</label><select id="t-approval" onchange="EDIT.approvalManual=true;EDIT.tool.approval=this.value"><option value="off" ${t.approval !== 'always' ? 'selected' : ''}>不审批</option><option value="always" ${t.approval === 'always' ? 'selected' : ''}>每次都审批</option></select>
     <label for="t-result-format">返回格式</label><div><select id="t-result-format" onchange="resultFormatChanged()">${[['auto','自动清洗'],['raw','原始 HTML'],['selector','只取区域']].map(([v,l]) => `<option value="${v}" ${(t.config && t.config.result_format || 'auto') === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
       <input id="t-result-selector" class="mono" style="margin-top:6px;width:100%;${(t.config && t.config.result_format) === 'selector' ? '' : 'display:none'}" placeholder="CSS 选择器，例如 div#main 或 #bug-content" value="${esc((t.config && t.config.result_selector) || '')}">
@@ -850,11 +982,13 @@ function drawEditor() {
     <div class="muted small">可以不选：工具会先保存，之后在「流程包」页用「+ 添加工具」放进去。</div>
   </div>
   <div class="row" style="margin-top:18px;justify-content:flex-end"><button onclick="closeModal()">取消</button><button class="pri big" onclick="saveTool()">保存工具</button></div>`);
+  renderToolEnvPreview();
 }
 function defaultToolApproval(method) { return ['POST', 'PUT', 'PATCH', 'DELETE', 'WS'].includes(String(method).toUpperCase()) ? 'always' : 'off'; }
 function toolMethodChanged() {
   EDIT.tool.method = $('#t-method').value;
   if (!EDIT.tool.id && !EDIT.approvalManual) $('#t-approval').value = EDIT.tool.approval = defaultToolApproval(EDIT.tool.method);
+  renderToolEnvPreview();
 }
 function paramsTable(ps) {
   if (!ps.length) return '<span class="muted small">无参数（模板里出现的 {{名称}} 会自动成为参数）</span>';
@@ -880,6 +1014,8 @@ function collectEditor() {
   if ($('#t-result-selector')) t.config.result_selector = $('#t-result-selector').value.trim();
   if ($('#t-detect-failure')) t.config.detect_failure = $('#t-detect-failure').checked;
   if ($('#t-op-kind')) t.config.op_kind = $('#t-op-kind').value || 'auto';
+  if ($('#t-env-svc')) t.config.env_service = $('#t-env-svc').value.trim();
+  if ($('#t-env-param')) t.config.env_param = t.config.env_service ? $('#t-env-param').value.trim() : '';
   try { t.headers = JSON.parse($('#t-headers').value || '{}'); } catch { throw new Error('请求头不是合法的 JSON'); }
   if (String(t.method).toUpperCase() === 'WS') {
     t.config = t.config || {};
@@ -1264,6 +1400,7 @@ function renderToolsBody() {
                 <div class="tools-title-line">
                   <span class="tools-title-txt">${esc(hasTitle ? t.title : t.name)}</span>
                   ${hasTitle ? `<span class="tools-code mono">${esc(t.name)}</span>` : ''}
+                  ${t.config && t.config.env_service ? `<span class="badge tools-st-env" title="已绑定服务环境：${esc(t.config.env_service)}">🌐 ${esc(t.config.env_service)}</span>` : ''}
                   ${pCnt ? `<span class="tools-param-cnt" title="业务参数数量">${pCnt} 参</span>` : ''}
                 </div>
                 <div class="tools-desc" title="${esc(sub + (t.url ? '\n' + t.url : ''))}">${esc(sub)}</div>
@@ -1520,9 +1657,21 @@ async function delTool(id) { if (!confirm('删除这个工具？')) return; awai
 async function testTool(id) {
   const d = await api('GET', '/api/tools/' + id);
   const t = d.tool;
+  const sv = d.env_service;
   const isFlow = String(t.method || '').toUpperCase() === 'FLOW';
+  let envHtml = '';
+  if (!isFlow && sv && Array.isArray(sv.envs) && sv.envs.length) {
+    const envParam = (t.config && t.config.env_param) || 'env';
+    const defEnv = sv.env_required ? '' : (sv.default_env || sv.envs[0].key);
+    envHtml = `<label>${esc(envParam)}${sv.env_required ? ' *' : ''} <span class="badge tools-st-env">服务环境</span></label>
+      <select class="targ" data-n="${esc(envParam)}" data-t="string">
+        ${sv.env_required ? '<option value="">-- 请选择环境 --</option>' : ''}
+        ${sv.envs.map(e => `<option value="${esc(e.key)}" ${e.key === defEnv ? 'selected' : ''}>${esc(e.key)}${e.label ? '（' + esc(e.label) + '）' : ''} — ${esc(e.base_url)}</option>`).join('')}
+      </select>`;
+  }
+  const paramsHtml = (t.params || []).map(p => `<label>${esc(p.name)}${p.required ? ' *' : ''}</label><input class="targ" data-n="${esc(p.name)}" data-t="${esc(p.type)}" value="${esc(p.test_value || p.default || '')}" placeholder="${esc(p.description)}">`).join('');
   openModal(`<h2>测试工具 <span class="mono">${esc(t.name)}</span> ${isFlow ? toolTypeBadge(t) : ''}</h2>
-   <div class="form-grid">${t.params.map(p => `<label>${esc(p.name)}${p.required ? ' *' : ''}</label><input class="targ" data-n="${esc(p.name)}" data-t="${esc(p.type)}" value="${esc(p.test_value || p.default || '')}" placeholder="${esc(p.description)}">`).join('') || '<div class="full muted">这个工具没有参数</div>'}</div>
+   <div class="form-grid">${envHtml}${paramsHtml || (envHtml ? '' : '<div class="full muted">这个工具没有参数</div>')}</div>
    <div class="row" style="margin-top:14px"><button type="button" class="pri" onclick="runTool(${id})">▶ 运行</button><span class="muted small">${isFlow ? '将按节点编排顺序执行自定义脚本与子工具（留空将尝试使用参数默认值）' : '会用专用浏览器里的登录态发出真实请求'}</span></div>
    <div id="run-out" style="margin-top:12px"></div>`);
 }
@@ -1909,7 +2058,7 @@ async function saveApprovalTimeout(form) {
 }
 async function importFile(inp) {
   const f = inp.files[0]; if (!f) return;
-  try { const r = await api('POST', '/api/import', await f.text()); toast(`导入完成：新增工具 ${r.tools_added}，更新 ${r.tools_updated}；新增流程包 ${r.packs_added}；登录配置 ${r.sites_added + r.sites_updated} 个` + ((r.vault_to_fill || []).length ? `。请到「配置管理」填写：${r.vault_to_fill.join('、')}` : ''), 7000); refreshStatus(); }
+  try { const r = await api('POST', '/api/import', await f.text()); const envCnt = (r.env_services_added || 0) + (r.env_services_updated || 0); toast(`导入完成：新增工具 ${r.tools_added}，更新 ${r.tools_updated}；新增流程包 ${r.packs_added}；登录配置 ${r.sites_added + r.sites_updated} 个${envCnt ? `；服务环境 ${envCnt} 个` : ''}` + ((r.vault_to_fill || []).length ? `。请到「配置管理」填写：${r.vault_to_fill.join('、')}` : ''), 7000); refreshStatus(); }
   catch (e) { toast('导入失败：' + e.message, 5000); }
   inp.value = '';
 }
@@ -2025,7 +2174,7 @@ async function editSite(id) {
   openModal(`
   <h2>${id ? '编辑登录配置' : '添加网站'}</h2>
   <div class="form-grid">
-    <label>网站地址 *</label><div><input id="s-origin" class="mono" value="${esc(s.origin)}" placeholder="https://app.example.com"><div class="muted small">请填写 http:// 或 https://。WebSocket 地址请改成对应的网页源（wss → https，ws → http）。</div></div>
+    <label>网站地址 *</label><div><input id="s-origin" class="mono" value="${esc(s.origin)}" placeholder="http://10.0.1.5:8080 或 https://app.example.com"><div class="muted small">请填写 http:// 或 https://。WebSocket 地址请改成对应的网页源（wss → https，ws → http）。</div></div>
     <label>名称</label><input id="s-name" value="${esc(s.name)}" placeholder="禅道">
     <label>登录方式</label><select id="s-method" onchange="siteMethodUI()">${Object.entries(METHOD_NAMES).map(([k, n]) => `<option value="${k}" ${k === s.method ? 'selected' : ''}>${n}</option>`).join('')}</select>
     <label>登录入口</label><input id="s-entry" class="mono" value="${esc(s.entry_url)}" placeholder="留空 = 网站首页（会自动跳到登录页）">
@@ -2067,7 +2216,7 @@ async function saveSite(id) {
   const mapOrigin = v => {
     if (!v) return v;
     try {
-      const u = new URL(v.includes('://') ? v : ('https://' + v));
+      const u = new URL(applyDefaultScheme(v));
       if (u.protocol === 'wss:') u.protocol = 'https:';
       else if (u.protocol === 'ws:') u.protocol = 'http:';
       if (u.protocol === 'http:' || u.protocol === 'https:') return u.origin;
@@ -2091,10 +2240,74 @@ async function saveSite(id) {
 
 // ---------- 配置管理 ----------
 let VAULT = { items: [] };
+let VAULT_TAB = 'items'; // 'items' | 'envs'
+let ENV_SERVICES = [];
+
+function setVaultTab(tab) {
+  VAULT_TAB = tab === 'envs' ? 'envs' : 'items';
+  render();
+}
+function goToEnvServices() {
+  VAULT_TAB = 'envs';
+  closeModal();
+  if (ROUTE === 'vault') render();
+  else location.hash = '#/vault';
+}
 async function pageVault(app) {
-  VAULT = await api('GET', '/api/vault');
+  const [vaultResp, envResp] = await Promise.all([
+    api('GET', '/api/vault'),
+    api('GET', '/api/env-services').catch(() => []),
+  ]);
+  VAULT = vaultResp || { items: [] };
+  ENV_SERVICES = envResp || [];
+
+  const tabsHtml = `<div class="tabs" role="tablist" style="margin-top:0;margin-bottom:14px">
+    <button type="button" role="tab" aria-selected="${VAULT_TAB === 'items'}" class="${VAULT_TAB === 'items' ? 'on' : ''}" onclick="setVaultTab('items')">🔑 凭证与配置 (${VAULT.items.length})</button>
+    <button type="button" role="tab" aria-selected="${VAULT_TAB === 'envs'}" class="${VAULT_TAB === 'envs' ? 'on' : ''}" onclick="setVaultTab('envs')">🌐 服务环境 (${ENV_SERVICES.length})</button>
+  </div>`;
+
+  if (VAULT_TAB === 'envs') {
+    app.innerHTML = `
+    <div class="card"><h2>配置管理</h2>
+      ${tabsHtml}
+      <p class="muted small">按「服务」管理不同环境（如 <code>dev</code> / <code>test</code> / <code>prod</code>）的基础地址映射，同时支持 <code>http://</code>、<code>https://</code>（含 IP、端口、路径前缀）以及 <code>ws://</code> / <code>wss://</code>。
+      同一流程包里即便有多个不同域名的工具，只要绑定各自的服务环境，AI 调用时只需传入逻辑环境名（如 <code>test</code>），系统会自动路由到对应服务的真实地址并自动隔离「登录中心」会话。</p>
+      ${ENV_SERVICES.length === 0 ? '<div class="empty">还没有服务环境。点击下方「＋ 新建服务环境」，让同一个接口一套工具同时覆盖开发、测试、生产环境（无需再录制多份工具）。</div>' : `
+      <table><thead><tr><th>服务名称</th><th>环境地址映射</th><th>已绑定工具</th><th></th></tr></thead><tbody>
+      ${ENV_SERVICES.map(sv => {
+        const bound = sv.bound_tools || [];
+        const matched = sv.matched_unbound_tools || [];
+        return `<tr>
+          <td style="min-width:160px">
+            <b>${esc(sv.name)}</b>
+            <div class="muted small">${esc(sv.description || '')}</div>
+            <div class="small" style="margin-top:4px">${sv.env_required ? '<span class="badge tools-st-approval">必传环境参数</span>' : `<span class="badge">默认: ${esc(sv.default_env || (sv.envs[0] && sv.envs[0].key) || '')}</span>`}</div>
+          </td>
+          <td>
+            <div class="env-list">${(sv.envs || []).map(e => {
+              const isDef = !sv.env_required && sv.default_env === e.key;
+              return `<div class="env-list-row"><span class="env-tag">${esc(e.key)}${e.label ? ' · ' + esc(e.label) : ''}${isDef ? ' ★默认' : ''}</span> <code class="small">${esc(e.base_url)}</code></div>`;
+            }).join('')}</div>
+          </td>
+          <td style="min-width:170px">
+            <div><b>${bound.length}</b> 个工具${bound.length ? `<div class="muted small mono">${bound.slice(0, 4).map(t => esc(t.name)).join('、')}${bound.length > 4 ? ` 等 ${bound.length} 个` : ''}</div>` : ''}</div>
+            ${matched.length ? `<div style="margin-top:6px"><button type="button" class="sm pri" onclick="bindMatchedEnvTools(${sv.id})" title="${matched.map(t => esc(t.name + ' (' + t.url + ')')).join('\n')}">⚡ 一键绑定 ${matched.length} 个同域名工具</button></div>` : ''}
+          </td>
+          <td style="text-align:right;white-space:nowrap">
+            <button type="button" onclick="editEnvService(${sv.id})">编辑</button>
+            <button type="button" class="danger" onclick="delEnvService(${sv.id})">删除</button>
+          </td>
+        </tr>`;
+      }).join('')}
+      </tbody></table>`}
+      <div class="row" style="margin-top:12px"><button type="button" class="pri" onclick="editEnvService(0)">＋ 新建服务环境</button></div>
+    </div>`;
+    return;
+  }
+
   app.innerHTML = `
   <div class="card"><h2>配置管理</h2>
+    ${tabsHtml}
     <p class="muted small">保存网站账号、密码、API Key 等配置。<b>密码类</b>的值加密保存在本机（密钥在数据目录的 <code>secret.key</code>），页面上默认隐藏；
     工具模板里用 <code>{{secret.名称}}</code> 或 <code>{{cfg.名称}}</code> 引用，调用时在本机替换——<b>AI 看不到这些值</b>：工具列表和导出文件里只有名称；<b>密码类</b>的值即使被网站原样返回，也会在调用结果、错误信息和日志里被替换成 ******。（普通类适合用户名等不敏感的值，网站返回内容里本来就有的不会被遮盖。）
     「账号密码」登录方式的网站会自动使用绑定到该网站的账号密码。</p>
@@ -2110,6 +2323,127 @@ async function pageVault(app) {
     </tbody></table>`}
     <div class="row" style="margin-top:12px"><button onclick="editVault(0)">＋ 添加配置</button></div>
   </div>`;
+}
+let ENV_FORM_ROWS = [];
+function collectEnvFormRows() {
+  const rows = [];
+  let defIdx = 0;
+  document.querySelectorAll('#es-rows .env-row').forEach((tr, idx) => {
+    const defRadio = $('input[name="es-def"]', tr);
+    if (defRadio && defRadio.checked) defIdx = idx;
+    rows.push({
+      key: ($('.es-key', tr)?.value || '').trim(),
+      label: ($('.es-label', tr)?.value || '').trim(),
+      base_url: ($('.es-url', tr)?.value || '').trim(),
+    });
+  });
+  return { rows, defIdx };
+}
+function renderEnvFormRows(rows, defIdx) {
+  const box = $('#es-rows');
+  if (!box) return;
+  box.innerHTML = rows.map((r, i) => `
+    <tr class="env-row">
+      <td style="text-align:center"><input type="radio" name="es-def" value="${i}" ${i === defIdx ? 'checked' : ''} title="设为默认环境"></td>
+      <td><input class="es-key mono" value="${esc(r.key)}" placeholder="dev / test / prod"></td>
+      <td><input class="es-label" value="${esc(r.label || '')}" placeholder="线下开发 / 测试 / 生产"></td>
+      <td><input class="es-url mono" value="${esc(r.base_url)}" placeholder="http://10.0.1.5:8080 或 https://api.example.com"></td>
+      <td><button type="button" class="sm danger" onclick="removeEnvFormRow(${i})" ${rows.length <= 1 ? 'disabled' : ''}>×</button></td>
+    </tr>`).join('');
+}
+function addEnvFormRow() {
+  const { rows, defIdx } = collectEnvFormRows();
+  rows.push({ key: '', label: '', base_url: '' });
+  renderEnvFormRows(rows, defIdx);
+}
+function removeEnvFormRow(idx) {
+  const { rows, defIdx } = collectEnvFormRows();
+  if (rows.length <= 1) return;
+  rows.splice(idx, 1);
+  const nextDef = defIdx >= rows.length ? 0 : (defIdx > idx ? defIdx - 1 : defIdx);
+  renderEnvFormRows(rows, nextDef);
+}
+function editEnvService(id) {
+  const sv = id ? ENV_SERVICES.find(x => x.id === id) : {
+    id: 0,
+    name: '',
+    description: '',
+    default_env: 'test',
+    env_required: false,
+    envs: [
+      { key: 'dev', label: '线下开发', base_url: '' },
+      { key: 'test', label: '测试环境', base_url: '' },
+      { key: 'prod', label: '生产环境', base_url: '' },
+    ],
+  };
+  if (!sv) return;
+  const rows = (sv.envs || []).length ? sv.envs.map(e => ({ ...e })) : [{ key: 'dev', label: '线下开发', base_url: '' }];
+  let defIdx = rows.findIndex(r => r.key === sv.default_env);
+  if (defIdx < 0) defIdx = 0;
+  openModal(`
+  <h2>${id ? '编辑服务环境' : '新建服务环境'}</h2>
+  <div class="form-grid">
+    <label>服务名称 *</label><input id="es-name" value="${esc(sv.name)}" placeholder="例如：订单服务 / order-service（可中文或英文，同一服务下多个接口共用）">
+    <label>说明</label><input id="es-desc" value="${esc(sv.description || '')}" placeholder="可选，如：订单中心各环境接口地址映射">
+    <label>环境地址 *</label>
+    <div>
+      <table class="ds-table env-table">
+        <thead><tr><th style="width:46px;text-align:center">默认</th><th style="width:120px">环境标识 *</th><th style="width:130px">显示名</th><th>基础地址（支持 http:// / https:// / 端口 / 前缀）*</th><th style="width:42px"></th></tr></thead>
+        <tbody id="es-rows"></tbody>
+      </table>
+      <div class="row" style="margin-top:8px">
+        <button type="button" class="sm" onclick="addEnvFormRow()">＋ 添加环境行</button>
+        <span class="muted small">不写协议时，localhost / 内网 IP / 带端口默认补 <code>http://</code>，公网域名默认补 <code>https://</code>；可随时保留未填的行不保存。</span>
+      </div>
+    </div>
+    <label>调用校验</label>
+    <label class="chk"><input type="checkbox" id="es-required" ${sv.env_required ? 'checked' : ''}> 要求 AI 每次必须显式传入环境参数（不走默认环境）</label>
+  </div>
+  <div class="row" style="margin-top:18px;justify-content:flex-end"><button type="button" onclick="closeModal()">取消</button><button type="button" class="pri big" onclick="saveEnvService(${id})">保存服务环境</button></div>`);
+  renderEnvFormRows(rows, defIdx);
+}
+async function saveEnvService(id) {
+  const { rows, defIdx } = collectEnvFormRows();
+  const defKeyRaw = rows[defIdx] ? rows[defIdx].key : '';
+  const envs = [];
+  for (const r of rows) {
+    if (!r.key && !r.label && !r.base_url) continue;
+    envs.push({
+      key: r.key,
+      label: r.label,
+      base_url: applyDefaultScheme(r.base_url),
+    });
+  }
+  const envRequired = !!$('#es-required')?.checked;
+  const body = {
+    name: ($('#es-name')?.value || '').trim(),
+    description: ($('#es-desc')?.value || '').trim(),
+    env_required: envRequired,
+    default_env: envRequired ? '' : (envs.some(e => e.key === defKeyRaw) ? defKeyRaw : ((envs[0] && envs[0].key) || '')),
+    envs,
+  };
+  try {
+    if (id) await api('PUT', '/api/env-services/' + id, body);
+    else await api('POST', '/api/env-services', body);
+    closeModal();
+    toast('已保存服务环境');
+    render();
+  } catch (e) { toast('保存失败：' + e.message, 5000); }
+}
+async function delEnvService(id) {
+  if (!confirm('删除这个服务环境？（已绑定的工具会自动解除绑定并保留原完整请求地址，不会损坏工具）')) return;
+  try { await api('DELETE', '/api/env-services/' + id); toast('已删除服务环境'); render(); }
+  catch (e) { toast(e.message, 5000); }
+}
+async function bindMatchedEnvTools(id) {
+  const sv = ENV_SERVICES.find(x => x.id === id);
+  const ids = (sv && sv.matched_unbound_tools || []).map(t => t.id);
+  if (!ids.length) return;
+  try {
+    const r = await api('POST', `/api/env-services/${id}/bind-tools`, { tool_ids: ids });
+    toast(`已将 ${r.bound || 0} 个工具绑定到服务环境「${sv.name}」`);
+    render();
+  } catch (e) { toast('绑定失败：' + e.message, 5000); }
 }
 async function revealVault(id) {
   try { const r = await api('POST', `/api/vault/${id}/reveal`); const el = $('#v-val-' + id); el.textContent = r.value; setTimeout(() => render(), 15000); }
@@ -2647,11 +2981,12 @@ function switchFlowPreset(mode) {
 
 async function openCustomToolEditor(presetMode, id, loadedTool, loadedPacks) {
   try {
-    const [rtResp, allTools, allPacks, detailResp] = await Promise.all([
+    const [rtResp, allTools, allPacks, detailResp, envSvcs] = await Promise.all([
       api('GET', '/api/runtimes').catch(() => ({ runtimes: FLOW_RUNTIME_FALLBACK })),
       api('GET', '/api/tools'),
       loadedPacks ? Promise.resolve(loadedPacks) : api('GET', '/api/packs'),
       id && !loadedTool ? api('GET', '/api/tools/' + id) : Promise.resolve(null),
+      api('GET', '/api/env-services').catch(() => []),
     ]);
     const existing = loadedTool || (detailResp && detailResp.tool);
     const activePreset = presetMode === 'flow' ? 'flow' : 'script';
@@ -2697,6 +3032,7 @@ async function openCustomToolEditor(presetMode, id, loadedTool, loadedPacks) {
       runtimes: (rtResp && rtResp.runtimes && rtResp.runtimes.length) ? rtResp.runtimes : FLOW_RUNTIME_FALLBACK,
       tools: allTools || [],
       packs: allPacks || [],
+      envServices: envSvcs || [],
       packSel: selPacks,
       testResult: null,
       traceFields: {},
@@ -3016,6 +3352,27 @@ function extractTraceFieldPaths(val, prefix = '', out = [], limit = 80) {
   return out;
 }
 
+function flowSubToolParams(sub) {
+  const base = sub && Array.isArray(sub.params) ? [...sub.params] : [];
+  const svcName = sub && sub.config && sub.config.env_service;
+  if (svcName && FLOW_STATE && Array.isArray(FLOW_STATE.envServices)) {
+    const sv = FLOW_STATE.envServices.find(x => x.name === svcName);
+    if (sv && Array.isArray(sv.envs) && sv.envs.length) {
+      const envParam = (sub.config && sub.config.env_param) || 'env';
+      if (!base.some(p => p.name === envParam)) {
+        base.push({
+          name: envParam,
+          type: 'string',
+          required: !!sv.env_required,
+          default: sv.env_required ? '' : (sv.default_env || (sv.envs[0] && sv.envs[0].key) || ''),
+          description: `目标服务环境（${sv.name}）：${sv.envs.map(e => e.key).join(' / ')}`,
+        });
+      }
+    }
+  }
+  return base;
+}
+
 function syncFlowDerivedParams() {
   if (!FLOW_STATE) return;
   const t = FLOW_STATE.tool;
@@ -3025,7 +3382,7 @@ function syncFlowDerivedParams() {
 
   for (const s of (t.config && t.config.flow && t.config.flow.steps) || []) {
     const sub = s.kind === 'tool' ? FLOW_STATE.tools.find(x => x.name === s.tool_name) : null;
-    const subParams = new Map(((sub && sub.params) || []).map(p => [p.name, p]));
+    const subParams = new Map(flowSubToolParams(sub).map(p => [p.name, p]));
     if (s.args_from) {
       for (const m of String(s.args_from).matchAll(inputRefRe)) {
         if (!referenced.has(m[1])) referenced.set(m[1], null);
@@ -3205,7 +3562,7 @@ function refreshScriptStepSample(si, code) {
 function renderFlowStepToolBody(s, si, stage, steps) {
   const opts = flowSubToolOptions(s.tool_name);
   const selectedTool = FLOW_STATE.tools.find(x => x.name === s.tool_name);
-  const knownParams = selectedTool && Array.isArray(selectedTool.params) ? selectedTool.params : [];
+  const knownParams = flowSubToolParams(selectedTool);
   const knownNames = new Set(knownParams.map(p => p.name));
   const curArgs = (s.args && typeof s.args === 'object') ? s.args : {};
   const extraKeys = Object.keys(curArgs).filter(k => !knownNames.has(k));
@@ -3562,12 +3919,10 @@ function onFlowStepToolChange(si, toolName) {
   s.tool_name = toolName;
   const sub = FLOW_STATE.tools.find(x => x.name === toolName);
   const nextArgs = {};
-  if (sub && Array.isArray(sub.params)) {
-    for (const p of sub.params) {
-      nextArgs[p.name] = (s.args && s.args[p.name] !== undefined && s.args[p.name] !== '')
-        ? s.args[p.name]
-        : `{{input.${p.name}}}`;
-    }
+  for (const p of flowSubToolParams(sub)) {
+    nextArgs[p.name] = (s.args && s.args[p.name] !== undefined && s.args[p.name] !== '')
+      ? s.args[p.name]
+      : `{{input.${p.name}}}`;
   }
   s.args = nextArgs;
   syncFlowDerivedParams();

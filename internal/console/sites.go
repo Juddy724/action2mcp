@@ -3,6 +3,7 @@ package console
 import (
 	"action2mcp/internal/credential"
 	"action2mcp/internal/domain"
+	"action2mcp/internal/execution"
 	"action2mcp/internal/login"
 	"action2mcp/internal/recording"
 	sitecfg "action2mcp/internal/site"
@@ -35,14 +36,32 @@ type siteView struct {
 
 func (a *Server) siteViews() []siteView {
 	tools, _ := a.store.ListTools()
+	svcs, _ := a.store.ListEnvServices()
+	svcByName := make(map[string]*execution.EnvService, len(svcs))
+	for _, sv := range svcs {
+		svcByName[sv.Name] = sv
+	}
 	out := []siteView{}
 	for _, s := range a.store.ListSites() {
 		v := siteView{Site: s, Tools: []string{}, Creds: []string{}}
 		state := a.login().Snapshot(s.Origin)
 		v.Pending, v.PendingMsg, v.Relogins, v.Cooldown = state.Pending, state.PendingMsg, state.Relogins, state.Cooldown
 
+		seenTools := map[string]bool{}
 		for _, t := range tools {
-			if credential.SameSite(credential.Origin(t.URL), s.Origin) {
+			matched := credential.SameSite(credential.Origin(t.URL), s.Origin)
+			if !matched && strings.TrimSpace(t.Config.EnvService) != "" {
+				if sv := svcByName[strings.TrimSpace(t.Config.EnvService)]; sv != nil {
+					for _, e := range sv.Envs {
+						if credential.SameSite(credential.Origin(e.BaseURL), s.Origin) {
+							matched = true
+							break
+						}
+					}
+				}
+			}
+			if matched && !seenTools[t.Name] {
+				seenTools[t.Name] = true
 				v.Tools = append(v.Tools, t.Name)
 			}
 		}

@@ -82,6 +82,8 @@ type ToolConfig struct {
 	DetectFailure  *bool            `json:"detect_failure,omitempty"`  // nil = enabled; false disables
 	OpKind         string           `json:"op_kind,omitempty"`         // ""/"auto", "read", "write"
 	SampleOutput   string           `json:"sample_output,omitempty"`   // compact scrubbed JSON/text preview of output
+	EnvService     string           `json:"env_service,omitempty"`     // bound service environment mapping name
+	EnvParam       string           `json:"env_param,omitempty"`       // AI-facing environment enum parameter name (default "env")
 }
 
 const (
@@ -286,7 +288,18 @@ func (c *ToolConfig) ApplyDefaults() {
 }
 
 func ValidateToolConfig(method string, c ToolConfig, requireComplete bool) error {
+	if ep := strings.TrimSpace(c.EnvParam); ep != "" {
+		if !toolNameRe.MatchString(ep) {
+			return errors.New("环境参数名只能包含英文字母、数字、下划线和短横线（1–64 位）")
+		}
+		if ep == ApprovalNoteParam {
+			return fmt.Errorf("环境参数名不能使用保留字段 %s", ApprovalNoteParam)
+		}
+	}
 	if IsFlowMethod(method) {
+		if strings.TrimSpace(c.EnvService) != "" {
+			return errors.New("自定义流程工具不支持直接绑定服务环境，请在子工具上绑定")
+		}
 		if c.SqlGuardEnabled() || len(c.Messages) > 0 || c.Collect != nil || c.Auth != nil {
 			return errors.New("自定义流程工具不能包含 WebSocket 配置")
 		}

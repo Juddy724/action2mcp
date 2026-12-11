@@ -429,3 +429,11 @@ textarea.approval-arg{min-height:50px;resize:vertical}
   .tools-table tbody td[data-label]::before{content:attr(data-label) "：";color:var(--muted);font-size:12px;margin-inline-end:6px}
   .tools-row-actions{justify-content:flex-start;margin-top:4px}
 }
+
+/* Multi-environment service mappings */
+.env-list{display:flex;flex-direction:column;gap:4px}
+.env-list-row,.env-preview-list>div{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.env-preview-list{display:flex;flex-direction:column;gap:4px;margin-top:8px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:#fafbff}
+.env-tag{display:inline-flex;align-items:center;padding:1px 8px;border-radius:999px;font-size:11.5px;font-weight:600;background:#eef2ff;color:#3730a3;border:1px solid #c7d2fe;white-space:nowrap}
+.tools-st-env{background:#ecfdf5;color:#047857;border:1px solid #a7f3d0}
+.env-table th,.env-table td{padding:5px 6px}

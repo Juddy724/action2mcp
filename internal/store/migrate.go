@@ -16,7 +16,8 @@ const (
 	schemaVersionResultFull         = 10 // 0.5.9: approvals.result_full
 	schemaVersionSQLConsoleApproval = 11
 	schemaVersionResultPresentation = 12 // 0.5.12: result_format / detect_failure / op_kind in tools.config
-	schemaUserVersion               = schemaVersionResultPresentation
+	schemaVersionEnvServices        = 13 // env_services table + tools.config env_service / env_param
+	schemaUserVersion               = schemaVersionEnvServices
 )
 
 func sqlConsoleNameFromTool(name string) string {

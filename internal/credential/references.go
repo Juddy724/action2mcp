@@ -71,9 +71,7 @@ func NormalizeOrigin(s string) string {
 	if o := Origin(s); o != "" {
 		return o
 	}
-	if !strings.Contains(s, "://") {
-		s = "https://" + s
-	}
+	s = ApplyDefaultScheme(s)
 	u, err := url.Parse(s)
 	if err != nil || u.Host == "" {
 		return strings.TrimRight(s, "/")

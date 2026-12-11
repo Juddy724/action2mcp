@@ -398,12 +398,35 @@ func (t *Tool) Normalize() error {
 			}
 		}
 	case IsWSMethod(t.Method):
+		t.URL = strings.TrimSpace(t.URL)
+		if hasVaultConfigPrefix(t.URL) {
+			if strings.TrimSpace(t.Config.EnvService) != "" {
+				return errors.New("绑定服务环境时请求地址需填写完整的基准地址（ws:// 或 wss://），不能使用 {{cfg.*}} 前缀")
+			}
+			break
+		}
 		u, err := url.Parse(t.URL)
-		if err != nil || (u.Scheme != "ws" && u.Scheme != "wss") {
+		lowScheme := ""
+		if u != nil {
+			lowScheme = strings.ToLower(u.Scheme)
+		}
+		if err != nil || (lowScheme != "ws" && lowScheme != "wss") || u.Hostname() == "" {
 			return errors.New("WebSocket 工具地址必须以 ws:// 或 wss:// 开头")
 		}
 	default:
-		if _, err := url.Parse(t.URL); err != nil || !strings.HasPrefix(t.URL, "http") {
+		t.URL = strings.TrimSpace(t.URL)
+		if hasVaultConfigPrefix(t.URL) {
+			if strings.TrimSpace(t.Config.EnvService) != "" {
+				return errors.New("绑定服务环境时请求地址需填写完整的基准地址（http:// 或 https://），不能使用 {{cfg.*}} 前缀")
+			}
+			break
+		}
+		u, err := url.Parse(t.URL)
+		lowScheme := ""
+		if u != nil {
+			lowScheme = strings.ToLower(u.Scheme)
+		}
+		if err != nil || (lowScheme != "http" && lowScheme != "https") || u.Hostname() == "" {
 			return errors.New("请求地址必须以 http:// 或 https:// 开头")
 		}
 	}
@@ -596,11 +619,64 @@ func (t *Tool) bindValues(args map[string]any, resolve func(string) (string, err
 	return vals, nil
 }
 
+func hasVaultConfigPrefix(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if !strings.HasPrefix(s, "{{") {
+		return false
+	}
+	m := placeholderRe.FindStringSubmatchIndex(s)
+	if m == nil || m[0] != 0 {
+		return false
+	}
+	return strings.HasPrefix(s[m[2]:m[3]], "cfg.")
+}
+
+func renderURLTemplate(rawURL string, vals map[string]any, deferred *deferredCredentials) string {
+	beforeQuery, afterQuery, hasAfter := rawURL, "", false
+	if idx := strings.IndexAny(rawURL, "?#"); idx >= 0 {
+		beforeQuery = rawURL[:idx]
+		afterQuery = rawURL[idx:]
+		hasAfter = true
+	}
+	authEnd := 0
+	if schemeSep := strings.Index(beforeQuery, "://"); schemeSep >= 0 {
+		if relSlash := strings.IndexByte(beforeQuery[schemeSep+3:], '/'); relSlash >= 0 {
+			authEnd = schemeSep + 3 + relSlash
+		} else {
+			authEnd = len(beforeQuery)
+		}
+	} else if hasVaultConfigPrefix(beforeQuery) {
+		if firstSlash := strings.IndexByte(beforeQuery, '/'); firstSlash >= 0 {
+			authEnd = firstSlash
+		} else {
+			authEnd = len(beforeQuery)
+		}
+	}
+
+	var b strings.Builder
+	last := 0
+	for _, m := range placeholderRe.FindAllStringSubmatchIndex(beforeQuery, -1) {
+		b.WriteString(beforeQuery[last:m[0]])
+		name := beforeQuery[m[2]:m[3]]
+		if m[1] <= authEnd && credential.IsRefName(name) {
+			b.WriteString(domain.ArgumentText(renderValue(vals, name, deferred, credentialEncoding{})))
+		} else {
+			b.WriteString(url.PathEscape(domain.ArgumentText(renderValue(vals, name, deferred, credentialEncoding{path: true}))))
+		}
+		last = m[1]
+	}
+	b.WriteString(beforeQuery[last:])
+	if hasAfter {
+		b.WriteString(placeholderRe.ReplaceAllStringFunc(afterQuery, func(m string) string {
+			n := placeholderRe.FindStringSubmatch(m)[1]
+			return url.QueryEscape(domain.ArgumentText(renderValue(vals, n, deferred, credentialEncoding{query: true})))
+		}))
+	}
+	return b.String()
+}
+
 func (t *Tool) renderValues(vals map[string]any, deferred *deferredCredentials) (method, u string, headers map[string]string, body string, err error) {
-	u = placeholderRe.ReplaceAllStringFunc(t.URL, func(m string) string {
-		n := placeholderRe.FindStringSubmatch(m)[1]
-		return url.QueryEscape(domain.ArgumentText(renderValue(vals, n, deferred, credentialEncoding{query: true})))
-	})
+	u = renderURLTemplate(t.URL, vals, deferred)
 	headers = map[string]string{}
 	keys := make([]string, 0, len(t.Headers))
 	for k := range t.Headers {
@@ -916,6 +992,12 @@ func (a *Engine) send(p *PreparedCall, secrets *[]string) (*CallResult, error) {
 	t := &Tool{CredHeaders: p.credHeaders}
 	if err != nil {
 		return nil, err
+	}
+	if p.hasVaultPrefixURL {
+		parsedU, perr := url.Parse(u)
+		if perr != nil || parsedU.Hostname() == "" || (strings.ToLower(parsedU.Scheme) != "http" && strings.ToLower(parsedU.Scheme) != "https") {
+			return nil, fmt.Errorf("最终请求地址 %s 必须是有效的 http:// 或 https:// 地址", u)
+		}
 	}
 	if err := a.guard.CheckDestination(context.Background(), u); err != nil {
 		return nil, err

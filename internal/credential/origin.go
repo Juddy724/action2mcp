@@ -6,14 +6,37 @@ import (
 	"strings"
 )
 
+// ApplyDefaultScheme prepends http:// for local/private/explicitly-non-443-ported
+// bare hosts, and https:// for ordinary public hostnames, when no scheme is given.
+func ApplyDefaultScheme(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.Contains(raw, "://") {
+		return raw
+	}
+	authority := raw
+	if idx := strings.IndexAny(authority, "/?#"); idx >= 0 {
+		authority = authority[:idx]
+	}
+	scheme := "https://"
+	if u, err := url.Parse("http://" + authority); err == nil && u.Hostname() != "" {
+		host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+		port := u.Port()
+		isLocalHost := host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local")
+		ip := net.ParseIP(host)
+		isPrivateIP := ip != nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast())
+		if isLocalHost || isPrivateIP || (port != "" && port != "443") {
+			scheme = "http://"
+		}
+	}
+	return scheme + raw
+}
+
 func Origin(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return ""
 	}
-	if !strings.Contains(raw, "://") {
-		raw = "https://" + raw
-	}
+	raw = ApplyDefaultScheme(raw)
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" {
 		return ""

@@ -30,6 +30,9 @@ type Repository interface {
 	SavePack(p *store.Pack) error
 	ListTools() ([]*execution.Tool, error)
 	ListMiddleware() ([]*mwconfig.Middleware, error)
+	ListEnvServices() ([]*execution.EnvService, error)
+	GetEnvServiceByName(name string) (*execution.EnvService, error)
+	SaveEnvService(s *execution.EnvService) error
 }
 
 // transferSecrets turns values into vault references and only creates empty
@@ -93,15 +96,24 @@ type exportMW struct {
 }
 
 type exportFile struct {
-	Format     string       `json:"format"`
-	Version    int          `json:"version"`
-	ExportedAt string       `json:"exported_at"`
-	Note       string       `json:"note"`
-	Tools      []exportTool `json:"tools"`
-	Packs      []exportPack `json:"packs"`
-	Sites      []exportSite `json:"sites,omitempty"`
-	Vault      []exportVar  `json:"vault,omitempty"`
-	Middleware []exportMW   `json:"middleware,omitempty"`
+	Format      string             `json:"format"`
+	Version     int                `json:"version"`
+	ExportedAt  string             `json:"exported_at"`
+	Note        string             `json:"note"`
+	Tools       []exportTool       `json:"tools"`
+	Packs       []exportPack       `json:"packs"`
+	Sites       []exportSite       `json:"sites,omitempty"`
+	Vault       []exportVar        `json:"vault,omitempty"`
+	Middleware  []exportMW         `json:"middleware,omitempty"`
+	EnvServices []exportEnvService `json:"env_services,omitempty"`
+}
+
+type exportEnvService struct {
+	Name        string               `json:"name"`
+	Description string               `json:"description,omitempty"`
+	DefaultEnv  string               `json:"default_env,omitempty"`
+	EnvRequired bool                 `json:"env_required,omitempty"`
+	Envs        []execution.EnvEntry `json:"envs"`
 }
 
 // exportSite is a 登录配置 (no cookies, no passwords – only {{secret.X}} references).
@@ -119,15 +131,17 @@ type exportVar struct {
 }
 
 type ImportResult struct {
-	ToolsAdded   int      `json:"tools_added"`
-	ToolsUpdated int      `json:"tools_updated"`
-	PacksAdded   int      `json:"packs_added"`
-	PacksUpdated int      `json:"packs_updated"`
-	SitesAdded   int      `json:"sites_added"`
-	SitesUpdated int      `json:"sites_updated"`
-	MWAdded      int      `json:"middleware_added"`
-	MWUpdated    int      `json:"middleware_updated"`
-	VaultToFill  []string `json:"vault_to_fill"`
+	ToolsAdded         int      `json:"tools_added"`
+	ToolsUpdated       int      `json:"tools_updated"`
+	PacksAdded         int      `json:"packs_added"`
+	PacksUpdated       int      `json:"packs_updated"`
+	SitesAdded         int      `json:"sites_added"`
+	SitesUpdated       int      `json:"sites_updated"`
+	MWAdded            int      `json:"middleware_added"`
+	MWUpdated          int      `json:"middleware_updated"`
+	EnvServicesAdded   int      `json:"env_services_added"`
+	EnvServicesUpdated int      `json:"env_services_updated"`
+	VaultToFill        []string `json:"vault_to_fill"`
 }
 
 func (a *Service) Export() ([]byte, error) {
@@ -199,6 +213,24 @@ func (a *Service) Export() ([]byte, error) {
 	for _, it := range a.secrets.List() {
 		f.Vault = append(f.Vault, exportVar{it.Name, it.Type, it.Site, it.Note})
 	}
+	svcs, _ := a.repo.ListEnvServices()
+	for _, sv := range svcs {
+		envs := make([]execution.EnvEntry, 0, len(sv.Envs))
+		for _, e := range sv.Envs {
+			envs = append(envs, execution.EnvEntry{
+				Key:     e.Key,
+				Label:   a.secrets.Scrub(e.Label),
+				BaseURL: a.secrets.Scrub(e.BaseURL),
+			})
+		}
+		f.EnvServices = append(f.EnvServices, exportEnvService{
+			Name:        a.secrets.Scrub(sv.Name),
+			Description: a.secrets.Scrub(sv.Description),
+			DefaultEnv:  sv.DefaultEnv,
+			EnvRequired: sv.EnvRequired,
+			Envs:        envs,
+		})
+	}
 	return json.MarshalIndent(f, "", "  ")
 }
 
@@ -229,6 +261,24 @@ func (a *Service) Import(b []byte) (*ImportResult, error) {
 		}
 		if a.secrets.EnsureName(ev.Name, ev.Type, ev.Site, strings.TrimSuffix(note, "（录制时保存）")+"（待填写）") {
 			res.VaultToFill = append(res.VaultToFill, ev.Name)
+		}
+	}
+	for _, esv := range f.EnvServices {
+		sv := &execution.EnvService{
+			Name:        esv.Name,
+			Description: esv.Description,
+			DefaultEnv:  esv.DefaultEnv,
+			EnvRequired: esv.EnvRequired,
+			Envs:        esv.Envs,
+		}
+		if old, err := a.repo.GetEnvServiceByName(esv.Name); err == nil && old != nil {
+			sv.ID = old.ID
+			res.EnvServicesUpdated++
+		} else {
+			res.EnvServicesAdded++
+		}
+		if err := a.repo.SaveEnvService(sv); err != nil {
+			return res, errors.New("服务环境 " + esv.Name + ": " + err.Error())
 		}
 	}
 	ids := map[string]int64{}

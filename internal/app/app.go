@@ -103,6 +103,13 @@ func NewApp(dataDir string) (*App, error) {
 			}
 		}
 	}
+	if svcs, err := st.ListEnvServices(); err == nil {
+		for _, sv := range svcs {
+			for _, e := range sv.Envs {
+				st.EnsureSite(e.BaseURL)
+			}
+		}
+	}
 	go a.browserRuntime().CookieSyncLoop()
 	go a.loginRuntime().KeepaliveLoop()
 	go a.updaterRuntime().Loop(a.quit)

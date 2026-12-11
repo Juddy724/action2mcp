@@ -10,7 +10,26 @@ type Tool = execution.Tool
 type Cookie = execution.Cookie
 
 func (a *App) executor() *execution.Engine {
-	return execution.New(execution.Options{Vault: a.vault, ConsolePort: a.cfg.Port, HTTPClient: a.httpClient, Cookies: a.CookiesFor, ProfileCookies: a.browserRuntime().ReadProfileCookies, ReplaceCookies: a.store.ReplaceCookies, Header: a.loginRuntime().GetSiteHeader, Sessions: executionSessions{a}, Console: executionConsole{a}, Now: a.prepareNow, Debug: debugf})
+	return execution.New(execution.Options{
+		Vault:          a.vault,
+		ConsolePort:    a.cfg.Port,
+		HTTPClient:     a.httpClient,
+		Cookies:        a.CookiesFor,
+		ProfileCookies: a.browserRuntime().ReadProfileCookies,
+		ReplaceCookies: a.store.ReplaceCookies,
+		Header:         a.loginRuntime().GetSiteHeader,
+		Sessions:       executionSessions{a},
+		Console:        executionConsole{a},
+		EnvService: func(name string) *execution.EnvService {
+			sv, err := a.store.GetEnvServiceByName(name)
+			if err != nil {
+				return nil
+			}
+			return sv
+		},
+		Now:   a.prepareNow,
+		Debug: debugf,
+	})
 }
 
 type executionSessions struct{ app *App }
