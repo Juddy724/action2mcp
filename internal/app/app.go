@@ -30,7 +30,7 @@ import (
 	"time"
 )
 
-const Version = "0.7.14"
+const Version = "0.7.15"
 
 type App struct {
 	dataDir    string

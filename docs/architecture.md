@@ -1,6 +1,6 @@
 # Architecture
 
-Action2MCP **0.7.14** uses SQLite schema version **14**. The migration adds result previews and stored output to the middleware audit log. Earlier audit entries retain their original operation and status.
+Action2MCP **0.7.15** uses SQLite schema version **14**. The migration adds result previews and stored output to the middleware audit log. Earlier audit entries retain their original operation and status.
 
 ## Packages
 
