@@ -10,6 +10,7 @@ import (
 	"action2mcp/internal/mcp"
 	"action2mcp/internal/mcpserver"
 	"action2mcp/internal/mwtools"
+	"action2mcp/internal/store"
 	"action2mcp/internal/transfer"
 	"action2mcp/internal/updater"
 	"context"
@@ -77,6 +78,7 @@ func (a *App) mcpServer() *mcpserver.Server {
 		a.mcpService = mcpserver.New(mcpserver.Options{
 			Version: Version, Repository: a.store, Sessions: &a.mcpSessions, Engine: a.executor,
 			Analysis: a.recAnalysis, Middlewares: a.middlewares, Approvals: a.approvals, Flow: a.flowRuntime,
+			Audit: a.store.AppendAudit,
 		})
 	})
 	return a.mcpService
@@ -107,13 +109,23 @@ func (a *App) flowRuntime() *flow.Executor {
 					return nil, "", fmt.Errorf("未找到名为 %s 的子工具", toolName)
 				}
 				var pending *invoke.Approved
-				prepared, err := a.executor().Prepare(subTool, args)
+				isGeneric := execution.IsGenericHTTPMethod(subTool.Method)
+				eng := a.executor()
+				prepared, err := eng.Prepare(subTool, args)
 				if err != nil {
+					if isGeneric {
+						svc, env, method, uri := execution.GenericHTTPBlockedSummary(subTool, args)
+						a.auditGenericHTTP(eng, subTool, "自定义工具编排", svc, env, subTool.Name, method+" "+uri, method, false, "拦截："+err.Error(), err.Error(), 0)
+					}
 					return nil, "", err
 				}
 				if subTool.Approval == "always" {
 					pending, err = a.approvals().Wait(ctx, subTool, args, prepared, "自定义工具编排", explanation)
 					if err != nil {
+						if isGeneric {
+							svc, env, method, uri, _ := prepared.GenericHTTPInfo()
+							a.auditGenericHTTP(eng, subTool, "自定义工具编排", svc, env, subTool.Name, method+" "+uri, method, false, "审批未通过："+err.Error(), err.Error(), 0)
+						}
 						return nil, "", err
 					}
 					cur, gerr := a.store.GetTool(subTool.ID)
@@ -140,7 +152,27 @@ func (a *App) flowRuntime() *flow.Executor {
 					}
 					return res.FinalOutput, res.Body, nil
 				}
-				res, err := a.executor().Send(prepared)
+				res, err := eng.Send(prepared)
+				if isGeneric {
+					svc, env, method, uri, _ := prepared.GenericHTTPInfo()
+					action := strings.TrimSpace(method + " " + uri)
+					switch {
+					case err != nil:
+						a.auditGenericHTTP(eng, subTool, "自定义工具编排", svc, env, subTool.Name, action, method, true, "调用失败："+err.Error(), err.Error(), 0)
+					case res != nil && res.Error != "":
+						summary := "请求失败：" + res.Error
+						if res.TraceID != "" {
+							summary += " (traceId=" + res.TraceID + ")"
+						}
+						a.auditGenericHTTP(eng, subTool, "自定义工具编排", svc, env, subTool.Name, action, method, true, summary, res.Body, res.DurationMs)
+					case res != nil:
+						summary := fmt.Sprintf("HTTP %d", res.Status)
+						if res.TraceID != "" {
+							summary += " (traceId=" + res.TraceID + ")"
+						}
+						a.auditGenericHTTP(eng, subTool, "自定义工具编排", svc, env, subTool.Name, action, method, true, summary, res.Body, res.DurationMs)
+					}
+				}
 				if err != nil {
 					if pending != nil {
 						a.approvals().Service().RecordResult(pending.Record.ID, "调用失败："+err.Error())
@@ -155,6 +187,13 @@ func (a *App) flowRuntime() *flow.Executor {
 				}
 				if res.Error != "" {
 					return nil, res.Body, errors.New(res.Error)
+				}
+				if isGeneric {
+					var parsed any
+					if json.Unmarshal([]byte(strings.TrimSpace(res.Body)), &parsed) != nil {
+						parsed = res.Body
+					}
+					return parsed, res.Body, nil
 				}
 				if res.Status >= 400 {
 					return nil, res.Body, fmt.Errorf("HTTP %d: %s", res.Status, res.Body)
@@ -226,4 +265,41 @@ func (a *App) console() *console.Server {
 		})
 	})
 	return a.consoleService
+}
+
+func (a *App) auditGenericHTTP(eng *execution.Engine, t *execution.Tool, client, service, env, toolName, action, perm string, allowed bool, summary, full string, ms int64) {
+	if a == nil || a.store == nil {
+		return
+	}
+	scrub := func(s string) string {
+		if eng != nil {
+			return eng.ScrubApprovalText(s, eng.McpToolSecrets(t))
+		}
+		if a.vault != nil {
+			return a.vault.Scrub(s)
+		}
+		return s
+	}
+	clip := func(s string, maxRunes int) string {
+		s = scrub(s)
+		if r := []rune(s); len(r) > maxRunes {
+			return string(r[:maxRunes]) + "…"
+		}
+		return s
+	}
+	target := "http:" + service
+	if env != "" {
+		target += "/" + env
+	}
+	a.store.AppendAudit(store.AuditEntry{
+		Client:     clip(client, 80),
+		MW:         clip(target, 80),
+		Tool:       clip(toolName, 64),
+		Action:     scrub(strings.TrimSpace(action)),
+		Perm:       clip(perm, 32),
+		Allowed:    allowed,
+		Result:     clip(summary, 300),
+		ResultFull: scrub(full),
+		MS:         ms,
+	})
 }

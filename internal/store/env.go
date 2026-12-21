@@ -81,10 +81,51 @@ func collectToolEnvServiceUpdates(tx *sql.Tx, oldName, newName string) ([]toolCo
 			return nil, err
 		}
 		cfg, err := execution.ParseToolConfigJSON(raw)
-		if err != nil || strings.TrimSpace(cfg.EnvService) != oldName {
+		if err != nil {
 			continue
 		}
-		cfg.EnvService = newName
+		changed := false
+		if strings.TrimSpace(cfg.EnvService) == oldName {
+			cfg.EnvService = newName
+			changed = true
+		}
+		if cfg.GenericHTTP != nil {
+			gh := cfg.GenericHTTP
+			seen := map[string]bool{}
+			next := make([]string, 0, len(gh.AllowedServices))
+			listChanged := false
+			for _, s := range gh.AllowedServices {
+				cur := strings.TrimSpace(s)
+				if cur == "" {
+					listChanged = true
+					continue
+				}
+				if cur == oldName {
+					listChanged = true
+					if newName == "" {
+						continue
+					}
+					cur = newName
+				}
+				if seen[cur] {
+					listChanged = true
+					continue
+				}
+				seen[cur] = true
+				next = append(next, cur)
+			}
+			if listChanged {
+				gh.AllowedServices = next
+				changed = true
+			}
+			if strings.TrimSpace(gh.DefaultService) == oldName {
+				gh.DefaultService = newName
+				changed = true
+			}
+		}
+		if !changed {
+			continue
+		}
 		updates = append(updates, toolConfigUpdate{id: id, config: cfg.Marshal()})
 	}
 	if err := rows.Err(); err != nil {
@@ -238,6 +279,9 @@ func (s *Store) BindToolsToEnvService(serviceID int64, toolIDs []int64) (int, er
 		}
 		if execution.IsFlowMethod(t.Method) {
 			return 0, fmt.Errorf("自定义流程工具 %s 不支持直接绑定服务环境", t.Name)
+		}
+		if execution.IsGenericHTTPMethod(t.Method) {
+			return 0, fmt.Errorf("通用 HTTP 工具 %s 请在工具编辑页中配置允许的服务环境列表", t.Name)
 		}
 		if t.ConfigError() != nil {
 			return 0, t.ConfigError()

@@ -37,6 +37,9 @@ type toolListResult struct {
 }
 
 func toolHostGroup(t *execution.Tool) (key, label string) {
+	if execution.IsGenericHTTPMethod(t.Method) {
+		return "__GENERIC_HTTP__", "通用 HTTP 直调"
+	}
 	if execution.IsFlowMethod(t.Method) {
 		return "__FLOW__", "自定义编排 / 脚本"
 	}
@@ -74,6 +77,19 @@ func toolIsWrite(t *execution.Tool) bool {
 		return true
 	case "FLOW":
 		return t.Approval == "always"
+	case "HTTP":
+		if t.Approval == "always" {
+			return true
+		}
+		if t.Config.GenericHTTP != nil {
+			for _, m := range t.Config.GenericHTTP.EffectiveAllowedMethods() {
+				switch strings.ToUpper(strings.TrimSpace(m)) {
+				case "POST", "PUT", "PATCH", "DELETE":
+					return true
+				}
+			}
+		}
+		return false
 	default:
 		return false
 	}
@@ -91,6 +107,10 @@ func toolMatches(row toolListRow, hostLabel, search, filter string) bool {
 		}
 	case "flow":
 		if !execution.IsFlowMethod(row.Method) {
+			return false
+		}
+	case "http":
+		if !execution.IsGenericHTTPMethod(row.Method) {
 			return false
 		}
 	}

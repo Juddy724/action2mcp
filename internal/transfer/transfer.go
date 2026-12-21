@@ -307,7 +307,9 @@ func (a *Service) Import(b []byte) (*ImportResult, error) {
 		} else {
 			res.ToolsAdded++
 		}
-		a.repo.EnsureSite(t.URL)
+		if !execution.IsFlowMethod(t.Method) && !execution.IsGenericHTTPMethod(t.Method) {
+			a.repo.EnsureSite(t.URL)
+		}
 		ids[t.Name] = t.ID
 	}
 	for _, es := range f.Sites {

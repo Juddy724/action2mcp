@@ -95,7 +95,7 @@ UNION ALL SELECT '', f.sql_guard, f.max_rows FROM source_guard_floor f JOIN sour
 
 func defaultApproval(method string) string {
 	switch strings.ToUpper(strings.TrimSpace(method)) {
-	case "POST", "PUT", "PATCH", "DELETE", "WS":
+	case "POST", "PUT", "PATCH", "DELETE", "WS", "HTTP":
 		return "always"
 	default:
 		return "off"

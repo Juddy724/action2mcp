@@ -132,6 +132,27 @@ func (l *jsonLimit) fit(raw json.RawMessage, budget int, path string, depth int)
 	}
 }
 
+// LimitJSON compacts raw JSON and prunes it to fit budget bytes while keeping
+// the output valid JSON. When budget <= 0, jsonBodyBudget is used.
+func LimitJSON(raw string, budget int) (fitted json.RawMessage, truncated bool, reason string, omittedPaths []string, moreOmitted bool) {
+	if budget <= 0 {
+		budget = jsonBodyBudget
+	}
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, []byte(strings.TrimPrefix(raw, "\ufeff"))); err != nil {
+		return nil, true, "invalid_json", nil, false
+	}
+	if compact.Len() <= budget {
+		return json.RawMessage(compact.Bytes()), false, "", nil, false
+	}
+	limit := &jsonLimit{reason: "output_limit"}
+	data := limit.fit(compact.Bytes(), budget, "", 0)
+	if data == nil {
+		data = json.RawMessage("null")
+	}
+	return data, true, limit.reason, limit.paths, limit.morePaths
+}
+
 // JSONEnvelope renders an over-limit JSON result after the caller supplies
 // its normal text scrubbing policy. The original JSON is nested under data.
 func (r *Response) JSONEnvelope(relogged bool, scrub func(string) string) (string, bool) {

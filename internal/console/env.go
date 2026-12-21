@@ -47,6 +47,18 @@ func (a *Server) envServiceViews() ([]envServiceView, error) {
 		if execution.IsFlowMethod(t.Method) {
 			continue
 		}
+		if execution.IsGenericHTTPMethod(t.Method) && t.Config.GenericHTTP != nil {
+			seen := map[string]bool{}
+			for _, raw := range t.Config.GenericHTTP.AllowedServices {
+				name := strings.TrimSpace(raw)
+				if name == "" || seen[name] {
+					continue
+				}
+				seen[name] = true
+				bound[name] = append(bound[name], summarizeEnvTool(t))
+			}
+			continue
+		}
 		if name := strings.TrimSpace(t.Config.EnvService); name != "" {
 			bound[name] = append(bound[name], summarizeEnvTool(t))
 			continue

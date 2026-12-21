@@ -55,18 +55,27 @@ func (a *Server) siteViews() []siteView {
 		v.Pending, v.PendingMsg, v.Relogins, v.Cooldown = state.Pending, state.PendingMsg, state.Relogins, state.Cooldown
 
 		for _, t := range tools {
-			svc := svcByName[strings.TrimSpace(t.Config.EnvService)]
-			targets := t.TargetsForSite(s.Origin, svc)
+			targets := t.TargetsForSiteMap(s.Origin, svcByName)
 			if len(targets) == 0 {
 				continue
 			}
 			v.Tools = append(v.Tools, t.Name)
-			if svc != nil {
-				b := siteToolEnvs{Service: svc.Name}
-				for _, target := range targets {
-					b.Envs = append(b.Envs, target.Env)
+			var svcNames []string
+			seenSvc := map[string]bool{}
+			var envNames []string
+			seenEnv := map[string]bool{}
+			for _, target := range targets {
+				if target.Service != "" && !seenSvc[target.Service] {
+					seenSvc[target.Service] = true
+					svcNames = append(svcNames, target.Service)
 				}
-				v.ToolEnvs[t.Name] = b
+				if target.Env != "" && !seenEnv[target.Env] {
+					seenEnv[target.Env] = true
+					envNames = append(envNames, target.Env)
+				}
+			}
+			if len(svcNames) > 0 {
+				v.ToolEnvs[t.Name] = siteToolEnvs{Service: strings.Join(svcNames, ", "), Envs: envNames}
 			}
 		}
 		for name := range a.vault.ForSite(s.Origin) {

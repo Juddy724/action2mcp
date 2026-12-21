@@ -94,7 +94,7 @@ func NewApp(dataDir string) (*App, error) {
 	// every site used by a tool or WebSocket middleware gets a 登录配置
 	if tools, err := st.ListTools(); err == nil {
 		for _, t := range tools {
-			if strings.TrimSpace(t.Config.EnvService) == "" && !execution.IsFlowMethod(t.Method) {
+			if strings.TrimSpace(t.Config.EnvService) == "" && !execution.IsFlowMethod(t.Method) && !execution.IsGenericHTTPMethod(t.Method) {
 				st.EnsureConfiguredSite(t.URL)
 			}
 		}

@@ -82,6 +82,9 @@ type PreparedCall struct {
 	wsConfig     ToolConfig
 	presentCfg        ToolConfig // result_format / selector / detect_failure snapshot (HTTP and WS)
 	hasVaultPrefixURL bool
+	genericHTTP       bool
+	timeoutMS         int
+	genericMeta       *genericHTTPMeta
 	configErr         error
 	wsStats           *wsSessionStats
 	explainVerifiedFP string
@@ -117,7 +120,8 @@ func (p *PreparedCall) fingerprint() string {
 		SQL         string
 		Guard       bool
 		MaxRows     int
-	}{r, locations, p.credHeaders, msgs, p.wsSQL, p.wsConfig.SqlGuardEnabled(), p.wsConfig.MaxRows()})
+		TimeoutMS   int `json:",omitempty"`
+	}{r, locations, p.credHeaders, msgs, p.wsSQL, p.wsConfig.SqlGuardEnabled(), p.wsConfig.MaxRows(), p.timeoutMS})
 	h := sha256.Sum256(b)
 	return hex.EncodeToString(h[:])
 }
@@ -141,6 +145,9 @@ func (p *PreparedCall) resolve(resolve func(string) (string, error)) (domain.Req
 }
 
 func (a *Engine) Prepare(t *Tool, args map[string]any) (*PreparedCall, error) {
+	if t != nil && IsGenericHTTPMethod(t.Method) {
+		return a.prepareGenericHTTP(t, args)
+	}
 	if t != nil && t.mwID != 0 {
 		tool, err := a.console.Refresh(t, args)
 		if err != nil {

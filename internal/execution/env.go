@@ -36,14 +36,15 @@ type EnvService struct {
 
 // SiteTarget is a request destination for one selectable environment, or for a fixed URL.
 type SiteTarget struct {
-	URL string
-	Env string
+	URL     string
+	Env     string
+	Service string
 }
 
 // TargetsForSite follows the same URL rewrite as execution. A bound tool can
 // only reach its configured environments, even if it was recorded elsewhere.
 func (t *Tool) TargetsForSite(origin string, service *EnvService) []SiteTarget {
-	if IsFlowMethod(t.Method) {
+	if IsFlowMethod(t.Method) || IsGenericHTTPMethod(t.Method) {
 		return nil
 	}
 	if strings.TrimSpace(t.Config.EnvService) == "" {
@@ -62,10 +63,53 @@ func (t *Tool) TargetsForSite(origin string, service *EnvService) []SiteTarget {
 		}
 		target, _, _, err := RewriteToolURL(t.URL, IsWSMethod(t.Method), service, env)
 		if err == nil {
-			targets = append(targets, SiteTarget{URL: target, Env: env.Key})
+			targets = append(targets, SiteTarget{URL: target, Env: env.Key, Service: service.Name})
 		}
 	}
 	return targets
+}
+
+// TargetsForSiteMap returns every reachable target on origin for a tool,
+// supporting both single env_service bindings and generic HTTP allowed_services
+// (excluding environments blocked by the generic HTTP policy).
+func (t *Tool) TargetsForSiteMap(origin string, services map[string]*EnvService) []SiteTarget {
+	if t == nil || IsFlowMethod(t.Method) {
+		return nil
+	}
+	if IsGenericHTTPMethod(t.Method) {
+		cfg := t.Config.GenericHTTP
+		if cfg == nil {
+			return nil
+		}
+		var targets []SiteTarget
+		seen := map[string]bool{}
+		for _, rawName := range cfg.AllowedServices {
+			name := strings.TrimSpace(rawName)
+			if name == "" || seen[name] {
+				continue
+			}
+			seen[name] = true
+			sv := services[name]
+			if sv == nil {
+				continue
+			}
+			for _, env := range sv.Envs {
+				if ok, _ := cfg.EnvAllowed(env); !ok {
+					continue
+				}
+				if credential.Origin(env.BaseURL) != origin {
+					continue
+				}
+				targets = append(targets, SiteTarget{
+					URL:     AdaptBaseURLScheme(env.BaseURL, false),
+					Env:     env.Key,
+					Service: sv.Name,
+				})
+			}
+		}
+		return targets
+	}
+	return t.TargetsForSite(origin, services[strings.TrimSpace(t.Config.EnvService)])
 }
 
 // NormalizeBaseURL validates and normalizes an explicit http(s) or ws(s) base URL

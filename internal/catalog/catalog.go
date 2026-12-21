@@ -62,7 +62,17 @@ func (a *Service) Persist(t *execution.Tool) error {
 	if err := a.repo.SaveTool(t); err != nil {
 		return err
 	}
-	if envSvc := strings.TrimSpace(t.Config.EnvService); envSvc != "" {
+	if execution.IsGenericHTTPMethod(t.Method) && t.Config.GenericHTTP != nil {
+		for _, svcName := range t.Config.GenericHTTP.AllowedServices {
+			if sv, err := a.repo.GetEnvServiceByName(svcName); err == nil && sv != nil {
+				for _, e := range sv.Envs {
+					if ok, _ := t.Config.GenericHTTP.EnvAllowed(e); ok {
+						a.repo.EnsureConfiguredSite(e.BaseURL)
+					}
+				}
+			}
+		}
+	} else if envSvc := strings.TrimSpace(t.Config.EnvService); envSvc != "" {
 		if sv, err := a.repo.GetEnvServiceByName(envSvc); err == nil && sv != nil {
 			for _, e := range sv.Envs {
 				a.repo.EnsureConfiguredSite(e.BaseURL)
@@ -90,6 +100,24 @@ func (a *Service) Validate(t *execution.Tool) error {
 		if _, ok := a.secrets.Lookup(n); !ok {
 			return errors.New("模板引用了不存在的配置项 " + n + "，请先在「配置管理」中添加")
 		}
+	}
+	if execution.IsGenericHTTPMethod(t.Method) {
+		cfg := t.Config.GenericHTTP
+		if cfg == nil {
+			return errors.New("通用 HTTP 工具缺少 generic_http 策略配置")
+		}
+		for _, svcName := range cfg.AllowedServices {
+			sv, err := a.repo.GetEnvServiceByName(svcName)
+			if err != nil || sv == nil {
+				return fmt.Errorf("服务环境「%s」不存在，请先在「配置管理 → 服务环境」中创建", svcName)
+			}
+		}
+		if t.Approval != "" {
+			if err := execution.ValidateGenericHTTPApproval(t); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	if envSvc := strings.TrimSpace(t.Config.EnvService); envSvc != "" {
 		if execution.IsFlowMethod(t.Method) {

@@ -369,6 +369,19 @@ func (t *Tool) Normalize() error {
 		t.Method = "GET"
 	}
 	switch {
+	case IsGenericHTTPMethod(t.Method):
+		t.URL = GenericHTTPPlaceholderURL
+		NormalizeGenericHTTPConfig(t.Config.GenericHTTP)
+		if err := ValidateGenericHTTPConfig(t.Config.GenericHTTP); err != nil {
+			return err
+		}
+		if t.Approval != "" {
+			if err := ValidateGenericHTTPApproval(t); err != nil {
+				return err
+			}
+		}
+		t.Params = []domain.Param{}
+		// Clean headers below without deriving placeholder params.
 	case IsFlowMethod(t.Method):
 		t.URL = strings.TrimSpace(t.URL)
 		if t.URL == "" {
@@ -444,6 +457,9 @@ func (t *Tool) Normalize() error {
 		ps = append(ps, p)
 	}
 	for _, n := range t.Placeholders() {
+		if IsGenericHTTPMethod(t.Method) {
+			break
+		}
 		if !have[n] {
 			ps = append(ps, domain.Param{Name: n, Type: "string", Required: true})
 			have[n] = true
@@ -899,11 +915,27 @@ func CookieHeader(cs []Cookie, rawURL string) (string, []Cookie) {
 }
 
 // CookieCSRFValue returns the token HTTP replay can derive from cookies
-// already matched to the request URL.
+// already matched to the request URL. Exact cookie name match takes priority
+// (including stripping an optional "x-" prefix) before substring fallback.
 func CookieCSRFValue(name string, matched []Cookie) string {
-	name = strings.ToLower(name)
-	if !strings.Contains(name, "csrf") && !strings.Contains(name, "xsrf") {
+	low := strings.ToLower(strings.TrimSpace(name))
+	if !strings.Contains(low, "csrf") && !strings.Contains(low, "xsrf") {
 		return ""
+	}
+	trimmed := strings.TrimPrefix(low, "x-")
+	for _, c := range matched {
+		if strings.EqualFold(c.Name, low) {
+			v, _ := url.QueryUnescape(c.Value)
+			return v
+		}
+	}
+	if trimmed != low {
+		for _, c := range matched {
+			if strings.EqualFold(c.Name, trimmed) {
+				v, _ := url.QueryUnescape(c.Value)
+				return v
+			}
+		}
 	}
 	for _, c := range matched {
 		key := strings.ToLower(c.Name)
@@ -913,6 +945,38 @@ func CookieCSRFValue(name string, matched []Cookie) string {
 		}
 	}
 	return ""
+}
+
+func preserveExactHeaderName(name string) bool {
+	return strings.EqualFold(name, "xsrf-token") ||
+		strings.EqualFold(name, "traceId") ||
+		strings.EqualFold(name, "rpcId")
+}
+
+func setHeader(h http.Header, name, value string) {
+	delHeaderCI(h, name)
+	if preserveExactHeaderName(name) {
+		h[name] = []string{value}
+		return
+	}
+	h.Set(name, value)
+}
+
+func hasHeaderCI(h http.Header, name string) bool {
+	for k := range h {
+		if strings.EqualFold(k, name) {
+			return true
+		}
+	}
+	return false
+}
+
+func delHeaderCI(h http.Header, name string) {
+	for k := range h {
+		if strings.EqualFold(k, name) {
+			delete(h, k)
+		}
+	}
 }
 
 type CallResult struct {
@@ -930,6 +994,8 @@ type CallResult struct {
 	Outcome     string            `json:"outcome,omitempty"`
 	Truncated   bool              `json:"truncated,omitempty"`
 	RowCount    int               `json:"row_count,omitempty"`
+	TraceID     string            `json:"trace_id,omitempty"`
+	RPCID       string            `json:"rpc_id,omitempty"`
 
 	JSONEnvelope bool `json:"-"`
 	hops         []string
@@ -975,6 +1041,10 @@ func (a *Engine) sendPresented(p *PreparedCall, snapshot, auditBody *string) (*C
 	res, err := a.send(p, &secrets)
 	if err != nil {
 		return nil, errors.New(a.ScrubApprovalText(err.Error(), secrets))
+	}
+	if p.genericHTTP {
+		a.presentGenericHTTP(p, res, secrets, snapshot, auditBody)
+		return res, nil
 	}
 	view := result.Response{Status: res.Status, Body: res.Body, Headers: res.Headers, Error: res.Error, Outcome: res.Outcome, Truncated: res.Truncated}
 	result.Present(result.Config{ResultFormat: p.presentCfg.ResultFormat, ResultSelector: p.presentCfg.ResultSelector, DetectFailure: p.presentCfg.DetectFailure, WebSocket: p.ws, SQLGuard: p.wsConfig.SqlGuardEnabled()}, &view)
@@ -1035,7 +1105,7 @@ func (a *Engine) send(p *PreparedCall, secrets *[]string) (*CallResult, error) {
 		return nil, err
 	}
 	call := func(cookies []Cookie, src string) (*CallResult, error) {
-		return a.callHTTP(t, method, u, headers, body, cookies, src, secrets)
+		return a.callHTTPWithTimeout(t, method, u, headers, body, cookies, src, secrets, p.timeoutMS)
 	}
 	cookies, src := a.cookies(u)
 	res, err := call(cookies, src)
@@ -1095,6 +1165,10 @@ func (a *Engine) Call(t *Tool, method, u string, headers map[string]string, body
 }
 
 func (a *Engine) callHTTP(t *Tool, method, u string, headers map[string]string, body string, cookies []Cookie, src string, secrets *[]string) (*CallResult, error) {
+	return a.callHTTPWithTimeout(t, method, u, headers, body, cookies, src, secrets, 0)
+}
+
+func (a *Engine) callHTTPWithTimeout(t *Tool, method, u string, headers map[string]string, body string, cookies []Cookie, src string, secrets *[]string, timeoutMS int) (*CallResult, error) {
 	ch, matched := CookieHeader(cookies, u)
 	res := &CallResult{URL: u, Method: method, ReqBody: body, CredSource: src}
 	for _, c := range matched {
@@ -1110,15 +1184,20 @@ func (a *Engine) callHTTP(t *Tool, method, u string, headers map[string]string, 
 		return nil, err
 	}
 	for k, v := range headers {
-		req.Header.Set(k, v)
+		setHeader(req.Header, k, v)
 	}
 	if ch != "" {
 		req.Header.Set("Cookie", ch)
 	}
 	// re-create CSRF-style headers from cookies with similar names
+	var csrfHeaders []string
 	for _, h := range t.CredHeaders {
+		if hasHeaderCI(req.Header, h) {
+			continue
+		}
 		if v := CookieCSRFValue(h, matched); v != "" {
-			req.Header.Set(h, v)
+			setHeader(req.Header, h, v)
+			csrfHeaders = append(csrfHeaders, h)
 			RememberCookieValue(secrets, v)
 		}
 	}
@@ -1130,14 +1209,14 @@ func (a *Engine) callHTTP(t *Tool, method, u string, headers map[string]string, 
 			if name == "cookie" || name == "authorization" || name == "proxy-authorization" || !credential.IsCredHeader(name) {
 				continue
 			}
-			if _, ok := req.Header[http.CanonicalHeaderKey(name)]; ok {
+			if hasHeaderCI(req.Header, name) {
 				continue
 			}
 			value, err := a.header(u, name)
 			if err != nil || value == "" {
 				continue
 			}
-			req.Header.Set(name, value)
+			setHeader(req.Header, name, value)
 			siteHeaders = append(siteHeaders, name)
 			RememberSecret(secrets, value)
 		}
@@ -1145,15 +1224,21 @@ func (a *Engine) callHTTP(t *Tool, method, u string, headers map[string]string, 
 	origin := credential.Origin(u)
 	start := time.Now()
 	client, closeIdle := a.guard.Client(a.httpClient)
+	if timeoutMS > 0 {
+		client.Timeout = time.Duration(timeoutMS) * time.Millisecond
+	}
 	defer closeIdle()
 	client.CheckRedirect = func(r *http.Request, via []*http.Request) error {
 		target := r.URL.String()
 		if err := a.guard.CheckDestination(r.Context(), target); err != nil {
 			return err
 		}
-		if len(siteHeaders) > 0 && credential.Origin(target) != origin {
+		if credential.Origin(target) != origin {
 			for _, name := range siteHeaders {
-				r.Header.Del(name)
+				delHeaderCI(r.Header, name)
+			}
+			for _, name := range csrfHeaders {
+				delHeaderCI(r.Header, name)
 			}
 		}
 		res.hops = append(res.hops, target)

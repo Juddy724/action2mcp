@@ -1166,23 +1166,172 @@ function renderToolEnvPreview() {
     <div class="muted small" style="margin-top:4px">AI 调用时会看到枚举参数 <code>${esc(envParam)}</code>（${svc.env_required ? '必填' : '默认 ' + esc(svc.default_env || (svc.envs[0] && svc.envs[0].key) || '')}），真实 URL 仅在本机映射。</div>`;
   mountPageLists(box);
 }
+function isGenericHTTPMethod(m) {
+  return String(m || '').toUpperCase() === 'HTTP';
+}
+const GENERIC_PROD_TOKENS = new Set(['prod', 'prd', 'production', 'online', 'live', 'release']);
+function genericHTTPProdEnv(entry) {
+  const key = String(entry && entry.key || '').toLowerCase().trim();
+  const toks = key.split(/[^a-z0-9]+/).filter(Boolean);
+  if (toks.some(t => GENERIC_PROD_TOKENS.has(t))) return true;
+  const label = String(entry && entry.label || '').replace(/非生产|非线上/g, '');
+  return label.includes('生产') || label.includes('线上');
+}
+function genericHTTPEnvAllowed(cfg, entry) {
+  if (!cfg) return false;
+  if (!cfg.allow_prod && genericHTTPProdEnv(entry)) return false;
+  const keyLow = String(entry && entry.key || '').toLowerCase();
+  if ((cfg.denied_envs || []).some(d => String(d || '').toLowerCase() === keyLow)) return false;
+  if ((cfg.allowed_envs || []).length > 0 && !cfg.allowed_envs.some(a => String(a || '').toLowerCase() === keyLow)) return false;
+  return true;
+}
+function defaultGenericHTTPConfig() {
+  return {
+    allowed_services: [],
+    default_service: '',
+    allowed_methods: ['GET', 'POST'],
+    allowed_path_prefixes: [],
+    allowed_envs: [],
+    denied_envs: [],
+    allow_prod: false,
+    auto_csrf: true,
+    csrf_headers: ['xsrf-token'],
+    auto_origin: true,
+    auto_referer: false,
+    default_timeout_ms: 30000,
+    max_timeout_ms: 120000,
+  };
+}
+async function openGenericHTTPEditor() {
+  const [packs, envSvcs] = await Promise.all([
+    api('GET', '/api/packs').catch(() => []),
+    api('GET', '/api/env-services').catch(() => []),
+  ]);
+  let last = []; try { last = JSON.parse(localStorage.getItem('a2m_last_packs') || '[]'); } catch (e) { }
+  const cfg = defaultGenericHTTPConfig();
+  if ((envSvcs || []).length === 1) {
+    cfg.allowed_services = [envSvcs[0].name];
+    cfg.default_service = envSvcs[0].name;
+  }
+  EDIT = {
+    tool: {
+      id: 0,
+      name: '',
+      title: '',
+      description: '',
+      method: 'HTTP',
+      url: 'env-http://generic',
+      approval: 'off',
+      headers: {
+        'Accept': 'application/json, text/plain, */*',
+        'X-Requested-With': 'XMLHttpRequest',
+      },
+      body: '',
+      params: [],
+      cred_headers: [],
+      config: { op_kind: 'auto', generic_http: cfg },
+    },
+    candidates: null,
+    packs: packs || [],
+    packSel: new Set((packs || []).filter(p => last.includes(p.id)).map(p => p.id)),
+    envServices: envSvcs || [],
+    approvalManual: true,
+  };
+  drawEditor();
+}
+function splitListInput(raw, sep) {
+  return String(raw || '').split(sep).map(s => s.trim()).filter(Boolean);
+}
+function syncGenericHTTPDefaultService() {
+  const sel = $('#gh-default-svc');
+  if (!sel) return;
+  const checked = [...document.querySelectorAll('.gh-svc:checked')].map(el => el.value);
+  const cur = sel.value;
+  sel.innerHTML = `<option value="">（必传 service 参数）</option>${checked.map(n => `<option value="${esc(n)}" ${n === cur ? 'selected' : ''}>${esc(n)}</option>`).join('')}`;
+  if (checked.length === 1) sel.value = checked[0];
+}
+function syncGenericHTTPProdApproval() {
+  const allowProd = !!$('#gh-allow-prod')?.checked;
+  const appSel = $('#t-approval');
+  if (!appSel) return;
+  if (allowProd) {
+    appSel.value = 'always';
+    appSel.disabled = true;
+    appSel.title = '允许访问生产环境时必须开启「每次都审批」';
+  } else {
+    appSel.disabled = false;
+    appSel.title = '';
+  }
+}
 function drawEditor() {
   const t = EDIT.tool;
   const cands = EDIT.candidates;
+  const isGeneric = isGenericHTTPMethod(t.method);
   if (!t.id && !EDIT.approvalManual) t.approval = defaultToolApproval(t.method);
+  const gh = isGeneric ? Object.assign(defaultGenericHTTPConfig(), (t.config && t.config.generic_http) || {}) : null;
+  if (gh && gh.allow_prod) t.approval = 'always';
+  const ghMethods = new Set((gh && gh.allowed_methods && gh.allowed_methods.length ? gh.allowed_methods : ['GET', 'POST']).map(m => String(m).toUpperCase()));
+  const ghSvcs = new Set(gh && gh.allowed_services || []);
+  const methodOptions = ['GET','HEAD','POST','PUT','PATCH','DELETE','WS','HTTP'];
   openModal(`
-  <h2>${t.id ? '编辑工具' : '保存为工具'}</h2>
-  ${cands ? `<h3>哪些值需要 AI 每次传入？<span class="muted small" style="font-weight:400">（勾选后会变成参数 {{名称}}）</span></h3>
+  <h2>${t.id ? '编辑工具' : (isGeneric ? '新建通用 HTTP 工具' : '保存为工具')} ${isGeneric ? '<span class="badge m-HTTP">HTTP</span>' : ''}</h2>
+  ${!isGeneric && cands ? `<h3>哪些值需要 AI 每次传入？<span class="muted small" style="font-weight:400">（勾选后会变成参数 {{名称}}）</span></h3>
    ${cands.length ? `<div class="cands" data-page-list="tool-candidates" data-label="候选参数">${cands.map((c, i) => c.secret ? secretCand(c, i) : `<label class="chk"><input type="checkbox" ${c.on ? 'checked' : ''} onchange="toggleCand(${i},this.checked)">
      <div><span class="mono">${esc(c.path)}</span> <span class="muted small">${c.loc === 'query' ? '网址参数' : c.loc === 'form' ? '表单' : 'JSON'}</span><br>
      <span class="muted small">示例：${esc(String(c.example).slice(0, 40))}</span>
      ${c.on ? `<br><input class="small" style="padding:2px 6px;width:150px" value="${esc(c.name)}" title="参数名" onchange="candName(${i},this.value);collectEditor();redraft().then(drawEditor)">` : ''}</div></label>`).join('')}</div>`
      : '<div class="muted small">这个请求没有可识别的参数，可以在下面模板里手动写 {{参数名}}。</div>'}<hr style="border:none;border-top:1px solid var(--line);margin:16px 0">` : ''}
   <div class="form-grid">
-    <label>工具标识 *</label><input id="t-name" class="mono" value="${esc(t.name)}" placeholder="search_customer（英文、数字、下划线）">
-    <label>显示名称</label><input id="t-title" value="${esc(t.title)}" placeholder="查询客户">
-    <label>用途说明</label><input id="t-desc" value="${esc(t.description)}" placeholder="告诉 AI 什么时候用它，例如：按关键字查询 CRM 客户，返回客户列表">
-    <label>请求</label><div class="row"><select id="t-method" onchange="toolMethodChanged()">${['GET','HEAD','POST','PUT','PATCH','DELETE','WS'].map(m => `<option ${m === t.method ? 'selected' : ''}>${m}</option>`).join('')}</select><input id="t-url" class="grow mono" value="${esc(t.url)}" oninput="renderToolEnvPreview()"></div>
+    <label>工具标识 *</label><input id="t-name" class="mono" value="${esc(t.name)}" placeholder="${isGeneric ? 'openxsb_test_http（英文、数字、下划线）' : 'search_customer（英文、数字、下划线）'}">
+    <label>显示名称</label><input id="t-title" value="${esc(t.title)}" placeholder="${isGeneric ? '测试环境通用 HTTP 直调' : '查询客户'}">
+    <label>用途说明</label><input id="t-desc" value="${esc(t.description)}" placeholder="${isGeneric ? '告诉 AI 允许调用哪些服务和路径，自动带登录中心 Cookie 与 xsrf-token' : '告诉 AI 什么时候用它，例如：按关键字查询 CRM 客户，返回客户列表'}">
+    <label>请求</label><div class="row"><select id="t-method" onchange="toolMethodChanged()">${methodOptions.map(m => `<option ${m === t.method ? 'selected' : ''}>${m}</option>`).join('')}</select>${isGeneric ? '<span class="muted small mono">env-http://generic（运行时按 service / env 解析目标地址，防 SSRF 与禁 prod）</span>' : `<input id="t-url" class="grow mono" value="${esc(t.url)}" oninput="renderToolEnvPreview()">`}</div>
+    ${isGeneric ? `
+    <label>允许的服务 *</label>
+    <div class="ghttp-box">
+      ${(EDIT.envServices || []).length ? `<div class="ghttp-checks">${(EDIT.envServices || []).map(sv => `<label class="chk"><input type="checkbox" class="gh-svc" value="${esc(sv.name)}" ${ghSvcs.has(sv.name) ? 'checked' : ''} onchange="syncGenericHTTPDefaultService()"> <span>${esc(sv.name)}</span> <span class="muted small">(${(sv.envs || []).map(e => esc(e.key)).join(' / ')})</span></label>`).join('')}</div>` : '<div class="notice small">还没有服务环境，请先前往「配置管理 → 服务环境」创建。</div>'}
+      <div class="row">
+        <span class="small muted">默认服务：</span>
+        <select id="gh-default-svc">
+          <option value="">（必传 service 参数）</option>
+          ${[...ghSvcs].map(n => `<option value="${esc(n)}" ${gh.default_service === n ? 'selected' : ''}>${esc(n)}</option>`).join('')}
+        </select>
+        <button type="button" class="sm" onclick="goToEnvServices()">管理服务环境</button>
+      </div>
+    </div>
+    <label>允许的方法</label>
+    <div class="ghttp-checks">${['GET','HEAD','POST','PUT','PATCH','DELETE'].map(m => `<label class="chk"><input type="checkbox" class="gh-method" value="${m}" ${ghMethods.has(m) ? 'checked' : ''}> <span class="mono">${m}</span></label>`).join('')}</div>
+    <label>路径前缀白名单</label>
+    <div>
+      <textarea id="gh-prefixes" class="mono" style="min-height:68px" placeholder="/socinsweb/&#10;/ptsshweb/&#10;/iitanalysis/">${esc((gh.allowed_path_prefixes || []).join('\n'))}</textarea>
+      <div class="muted small">每行一个，按路径段边界校验（如 <code>/socinsweb/</code> 仅允许 <code>/socinsweb</code> 及子路径）；留空表示不限制服务根路径下的子路径。</div>
+    </div>
+    <label>环境安全护栏</label>
+    <div class="ghttp-box">
+      <label class="chk"><input type="checkbox" id="gh-allow-prod" ${gh.allow_prod ? 'checked' : ''} onchange="syncGenericHTTPProdApproval()"> 允许访问生产环境（allow_prod；勾选后强制开启「每次都审批」）</label>
+      <div class="row">
+        <label class="small muted" style="display:flex;align-items:center;gap:6px">仅允许环境 <input id="gh-allowed-envs" class="mono" style="width:170px" value="${esc((gh.allowed_envs || []).join(', '))}" placeholder="可选，如 dev, test"></label>
+        <label class="small muted" style="display:flex;align-items:center;gap:6px">额外禁用环境 <input id="gh-denied-envs" class="mono" style="width:170px" value="${esc((gh.denied_envs || []).join(', '))}" placeholder="可选，如 uat, pre"></label>
+      </div>
+    </div>
+    <label>自动登录态头</label>
+    <div class="ghttp-box">
+      <div class="ghttp-checks">
+        <label class="chk"><input type="checkbox" id="gh-auto-csrf" ${gh.auto_csrf !== false ? 'checked' : ''}> 自动从同名 Cookie 补齐 CSRF 头</label>
+        <input id="gh-csrf-headers" class="mono" style="width:180px" value="${esc((gh.csrf_headers && gh.csrf_headers.length ? gh.csrf_headers : ['xsrf-token']).join(', '))}" placeholder="xsrf-token">
+      </div>
+      <div class="ghttp-checks">
+        <label class="chk"><input type="checkbox" id="gh-auto-origin" ${gh.auto_origin !== false ? 'checked' : ''}> 写方法自动补目标 Origin</label>
+        <label class="chk"><input type="checkbox" id="gh-auto-referer" ${gh.auto_referer ? 'checked' : ''}> 自动补目标 Referer</label>
+      </div>
+      <div class="muted small">不会主动生成或注入 <code>traceId</code> / <code>rpcId</code>；响应仅透出服务端实际返回的值。</div>
+    </div>
+    <label>超时（毫秒）</label>
+    <div class="row">
+      <label class="small muted" style="display:flex;align-items:center;gap:6px">默认 <input id="gh-def-timeout" type="number" min="1000" max="180000" style="width:110px" value="${gh.default_timeout_ms || 30000}"></label>
+      <label class="small muted" style="display:flex;align-items:center;gap:6px">上限 <input id="gh-max-timeout" type="number" min="1000" max="180000" style="width:110px" value="${gh.max_timeout_ms || 120000}"></label>
+    </div>
+    ` : `
     <label for="t-env-svc">服务环境</label><div>
       <div class="row">
         <select id="t-env-svc" onchange="toolEnvChanged()">
@@ -1193,33 +1342,50 @@ function drawEditor() {
         <button type="button" class="sm" onclick="goToEnvServices()">管理服务环境</button>
       </div>
       <div id="t-env-preview"></div>
-    </div>
+    </div>`}
     <label for="t-approval">审批模式</label><select id="t-approval" onchange="EDIT.approvalManual=true;EDIT.tool.approval=this.value"><option value="off" ${t.approval !== 'always' ? 'selected' : ''}>不审批</option><option value="always" ${t.approval === 'always' ? 'selected' : ''}>每次都审批</option></select>
+    ${isGeneric ? '' : `
     <label for="t-result-format">返回格式</label><div><select id="t-result-format" onchange="resultFormatChanged()">${[['auto','自动清洗'],['raw','原始 HTML'],['selector','只取区域']].map(([v,l]) => `<option value="${v}" ${(t.config && t.config.result_format || 'auto') === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
       <input id="t-result-selector" class="mono" style="margin-top:6px;width:100%;${(t.config && t.config.result_format) === 'selector' ? '' : 'display:none'}" placeholder="CSS 选择器，例如 div#main 或 #bug-content" value="${esc((t.config && t.config.result_selector) || '')}">
       <div class="muted small">JSON 原样返回。HTML 默认去掉脚本和导航并转成 Markdown；清洗后几乎为空会退回原始 HTML。</div></div>
-    <label for="t-detect-failure">失败检测</label><div><label class="chk"><input type="checkbox" id="t-detect-failure" ${(t.config && t.config.detect_failure === false) ? '' : 'checked'}> 开启后，页面上的错误提示或 JSON 失败码会标成工具错误，而不是成功结果。</label></div>
+    <label for="t-detect-failure">失败检测</label><div><label class="chk"><input type="checkbox" id="t-detect-failure" ${(t.config && t.config.detect_failure === false) ? '' : 'checked'}> 开启后，页面上的错误提示或 JSON 失败码会标成工具错误，而不是成功结果。</label></div>`}
     <label for="t-op-kind">操作类型</label><div><select id="t-op-kind">${[['auto','自动（按请求方法）'],['read','只读'],['write','写操作']].map(([v,l]) => `<option value="${v}" ${(t.config && t.config.op_kind || 'auto') === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
       <div class="muted small">站点用 POST 做查询时应选「只读」，这样不会被标成写操作。</div></div>
-    <label>请求头 (JSON)</label><textarea id="t-headers" style="min-height:80px">${esc(JSON.stringify(t.headers || {}, null, 2))}</textarea>
-    <label>请求体模板</label><textarea id="t-body" style="min-height:120px">${esc(t.body || '')}</textarea>
+    <label>${isGeneric ? '默认请求头 (JSON)' : '请求头 (JSON)'}</label><textarea id="t-headers" style="min-height:80px">${esc(JSON.stringify(t.headers || {}, null, 2))}</textarea>
+    ${isGeneric ? '' : `<label>请求体模板</label><textarea id="t-body" style="min-height:120px">${esc(t.body || '')}</textarea>`}
     ${String(t.method).toUpperCase() === 'WS' ? `<label>WebSocket 消息</label><textarea id="t-messages" class="mono" style="min-height:120px">${esc((t.config && t.config.messages || []).join('\n'))}</textarea>
     <label>SQL 护栏</label><div class="row"><label class="chk"><input type="checkbox" id="t-sqlguard" ${t.config && t.config.sql_guard && t.config.sql_guard.enabled ? 'checked' : ''}> 仅允许单条只读 SELECT，且必须有 LIMIT（最多 200 行）</label></div>
     <div class="muted small">护栏开启后执行前会发 EXPLAIN 预检；关闭护栏不能同时把审批降为「不审批」。令牌请使用 <code>{{header.sso-epctoken}}</code>，不要写入字面值。</div>` : ''}
-    <label>参数</label><div id="t-params">${paramsTable(t.params || [])}</div>
-    <label>配置引用</label><div class="muted small">模板里可以写 <code>{{secret.名称}}</code> / <code>{{cfg.名称}}</code> 引用「配置管理」里的值，调用时在本机替换，AI 看不到。${refsIn(t)}</div>
+    ${isGeneric ? '' : `<label>参数</label><div id="t-params">${paramsTable(t.params || [])}</div>`}
+    <label>配置引用</label><div class="muted small">${isGeneric ? '默认请求头里可写 <code>{{secret.名称}}</code> / <code>{{cfg.名称}}</code> 引用「配置管理」里的值，调用时在本机替换，AI 看不到。' : '模板里可以写 <code>{{secret.名称}}</code> / <code>{{cfg.名称}}</code> 引用「配置管理」里的值，调用时在本机替换，AI 看不到。'}${refsIn(t)}</div>
     <label>登录凭证</label><div class="ok-notice">${(t.cred_headers || []).length ? `已移除 <span class="mono">${esc(t.cred_headers.join(', '))}</span>，不会保存进工具。` : '工具里不保存任何登录凭证。'}调用时会自动从专用浏览器的登录态里取 Cookie（CSRF 类请求头会从同名 Cookie 自动补上）。</div>
     <label>放进流程包</label><div><div class="row" data-page-list="tool-edit-packs" data-label="可选流程包">${(EDIT.packs || []).map(p => `<label class="chk"><input type="checkbox" class="t-pack" value="${p.id}" ${EDIT.packSel.has(p.id) ? 'checked' : ''}> ${esc(p.name)} ${p.enabled ? '<span class="badge" style="background:#dcfce7;color:#15803d">已开启</span>' : ''}</label>`).join('')}</div>
       <input id="t-newpack" placeholder="或新建流程包，如：客服查单" style="width:220px"></div>
     <div class="muted small">可以不选：工具会先保存，之后在「流程包」页用「+ 添加工具」放进去。</div>
   </div>
   <div class="row" style="margin-top:18px;justify-content:flex-end"><button onclick="closeModal()">取消</button><button class="pri big" onclick="saveTool()">保存工具</button></div>`);
-  renderToolEnvPreview();
+  if (isGeneric) syncGenericHTTPProdApproval();
+  else renderToolEnvPreview();
 }
-function defaultToolApproval(method) { return ['POST', 'PUT', 'PATCH', 'DELETE', 'WS'].includes(String(method).toUpperCase()) ? 'always' : 'off'; }
+function defaultToolApproval(method) { return ['POST', 'PUT', 'PATCH', 'DELETE', 'WS', 'HTTP'].includes(String(method).toUpperCase()) ? 'always' : 'off'; }
 function toolMethodChanged() {
+  const prev = EDIT.tool.method;
   EDIT.tool.method = $('#t-method').value;
-  if (!EDIT.tool.id && !EDIT.approvalManual) $('#t-approval').value = EDIT.tool.approval = defaultToolApproval(EDIT.tool.method);
+  if (!EDIT.tool.id && !EDIT.approvalManual) {
+    EDIT.tool.approval = defaultToolApproval(EDIT.tool.method);
+    if ($('#t-approval')) $('#t-approval').value = EDIT.tool.approval;
+  }
+  if (isGenericHTTPMethod(prev) !== isGenericHTTPMethod(EDIT.tool.method)) {
+    if (isGenericHTTPMethod(EDIT.tool.method)) {
+      EDIT.tool.url = 'env-http://generic';
+      EDIT.tool.config = EDIT.tool.config || {};
+      EDIT.tool.config.generic_http = EDIT.tool.config.generic_http || defaultGenericHTTPConfig();
+    } else if (EDIT.tool.url === 'env-http://generic') {
+      EDIT.tool.url = '';
+    }
+    drawEditor();
+    return;
+  }
   renderToolEnvPreview();
 }
 function paramsTable(ps) {
@@ -1240,15 +1406,46 @@ function resultFormatChanged() {
 function collectEditor() {
   const t = EDIT.tool; if (!$('#t-name')) return t;
   t.name = $('#t-name').value.trim(); t.title = $('#t-title').value.trim(); t.description = $('#t-desc').value.trim();
-  t.method = $('#t-method').value; t.url = $('#t-url').value.trim(); t.body = $('#t-body').value;
+  t.method = $('#t-method').value;
+  const isGeneric = isGenericHTTPMethod(t.method);
+  t.url = isGeneric ? 'env-http://generic' : ($('#t-url') ? $('#t-url').value.trim() : t.url);
+  t.body = $('#t-body') ? $('#t-body').value : '';
   t.approval = $('#t-approval').value;
   t.config = t.config || {};
   if ($('#t-result-format')) t.config.result_format = $('#t-result-format').value || 'auto';
   if ($('#t-result-selector')) t.config.result_selector = $('#t-result-selector').value.trim();
   if ($('#t-detect-failure')) t.config.detect_failure = $('#t-detect-failure').checked;
   if ($('#t-op-kind')) t.config.op_kind = $('#t-op-kind').value || 'auto';
-  if ($('#t-env-svc')) t.config.env_service = $('#t-env-svc').value.trim();
-  if ($('#t-env-param')) t.config.env_param = t.config.env_service ? $('#t-env-param').value.trim() : '';
+  if (isGeneric) {
+    const allowedServices = [...document.querySelectorAll('.gh-svc:checked')].map(el => el.value);
+    const defaultService = ($('#gh-default-svc')?.value || '').trim();
+    const allowedMethods = [...document.querySelectorAll('.gh-method:checked')].map(el => el.value);
+    const allowedPathPrefixes = splitListInput($('#gh-prefixes')?.value, /\r?\n/);
+    const allowProd = !!$('#gh-allow-prod')?.checked;
+    if (allowProd) t.approval = 'always';
+    t.config.env_service = '';
+    t.config.env_param = '';
+    t.config.generic_http = {
+      allowed_services: allowedServices,
+      default_service: defaultService || (allowedServices.length === 1 ? allowedServices[0] : ''),
+      allowed_methods: allowedMethods,
+      allowed_path_prefixes: allowedPathPrefixes,
+      allow_prod: allowProd,
+      allowed_envs: splitListInput($('#gh-allowed-envs')?.value, /[,，\s]+/),
+      denied_envs: splitListInput($('#gh-denied-envs')?.value, /[,，\s]+/),
+      auto_csrf: !!$('#gh-auto-csrf')?.checked,
+      csrf_headers: splitListInput($('#gh-csrf-headers')?.value, /[,，\s]+/),
+      auto_origin: !!$('#gh-auto-origin')?.checked,
+      auto_referer: !!$('#gh-auto-referer')?.checked,
+      default_timeout_ms: Number($('#gh-def-timeout')?.value || 30000) || 30000,
+      max_timeout_ms: Number($('#gh-max-timeout')?.value || 120000) || 120000,
+    };
+    t.params = [];
+  } else {
+    delete t.config.generic_http;
+    if ($('#t-env-svc')) t.config.env_service = $('#t-env-svc').value.trim();
+    if ($('#t-env-param')) t.config.env_param = t.config.env_service ? $('#t-env-param').value.trim() : '';
+  }
   try { t.headers = JSON.parse($('#t-headers').value || '{}'); } catch { throw new Error('请求头不是合法的 JSON'); }
   if (String(t.method).toUpperCase() === 'WS') {
     t.config = t.config || {};
@@ -1303,6 +1500,13 @@ const TOOLS_UI = {
 
 function toolSubtitle(t) {
   if (t.description) return t.description;
+  if (isGenericHTTPMethod(t.method)) {
+    const gh = (t.config && t.config.generic_http) || {};
+    const svcs = (gh.allowed_services || []).join(' / ') || '未绑定服务';
+    const ms = (gh.allowed_methods && gh.allowed_methods.length ? gh.allowed_methods : ['GET', 'POST']).join(', ');
+    const pf = (gh.allowed_path_prefixes || []).length ? ` · 路径 ${gh.allowed_path_prefixes.join(', ')}` : '';
+    return `通用 HTTP 直调（${svcs} · ${ms} · ${gh.allow_prod ? '可含生产需审批' : '禁 prod'}${pf}）`;
+  }
   if (String(t.method || '').toUpperCase() === 'FLOW') {
     const steps = (t.config && t.config.flow && t.config.flow.steps) || [];
     if (steps.length === 1 && steps[0].kind === 'script') return `自定义脚本（${runtimeDisplayLabel(steps[0].runtime)}）`;
@@ -1379,7 +1583,10 @@ async function pageTools(app, epoch) {
     <section class="workspace-main" aria-labelledby="tools-title">
       <div class="page-heading">
         <div><h2 id="tools-title">工具</h2><p class="muted small">共 ${TOOLS_UI.catalog.size} 个。AI 可调用已开启流程包中的工具。</p></div>
-        <button type="button" class="pri" onclick="openCustomToolEditor()">＋ 新建自定义工具</button>
+        <div class="row">
+          <button type="button" onclick="openGenericHTTPEditor()">＋ 新建通用 HTTP 工具</button>
+          <button type="button" class="pri" onclick="openCustomToolEditor()">＋ 新建自定义工具</button>
+        </div>
       </div>
       <div class="tools-toolbar">
         <div class="tools-search-wrap">
@@ -1392,6 +1599,7 @@ async function pageTools(app, epoch) {
           <button type="button" class="tools-fchip" data-filter="all" aria-pressed="${TOOLS_UI.filter === 'all'}">全部</button>
           <button type="button" class="tools-fchip" data-filter="write" aria-pressed="${TOOLS_UI.filter === 'write'}">写操作</button>
           <button type="button" class="tools-fchip" data-filter="approval" aria-pressed="${TOOLS_UI.filter === 'approval'}">需审批</button>
+          <button type="button" class="tools-fchip" data-filter="http" aria-pressed="${TOOLS_UI.filter === 'http'}">通用 HTTP</button>
           <button type="button" class="tools-fchip" data-filter="flow" aria-pressed="${TOOLS_UI.filter === 'flow'}">FLOW 编排</button>
         </div>
       </div>
@@ -1504,6 +1712,8 @@ function renderToolDetail(t) {
       <dt>所属流程包</dt><dd>${(t.packs || []).map(esc).join('、') || '未加入流程包'}</dd>
       <dt>审批</dt><dd>${t.approval === 'always' ? '每次审批' : '关闭'}</dd>
       ${t.config?.env_service ? `<dt>服务环境</dt><dd>${esc(t.config.env_service)}</dd>` : ''}
+      ${isGenericHTTPMethod(t.method) && t.config?.generic_http ? `<dt>允许服务</dt><dd>${esc((t.config.generic_http.allowed_services || []).join('、') || '—')}</dd>
+      <dt>HTTP 策略</dt><dd class="small">方法：${esc((t.config.generic_http.allowed_methods || ['GET','POST']).join(', '))} · ${t.config.generic_http.allow_prod ? '允许 prod（强制审批）' : '禁 prod'}${(t.config.generic_http.allowed_path_prefixes || []).length ? `<br>路径前缀：<code>${esc(t.config.generic_http.allowed_path_prefixes.join('、'))}</code>` : ''}</dd>` : ''}
       ${t.description ? `<dt>说明</dt><dd>${esc(t.description)}</dd>` : ''}
     </dl>
     <section class="inspector-section"><h3>参数</h3>
@@ -1618,6 +1828,7 @@ function renderToolsBody() {
                   <button type="button" class="row-title" aria-controls="tools-detail" ${active ? 'aria-current="true"' : ''}>${esc(hasTitle ? t.title : t.name)}</button>
                   ${hasTitle ? `<span class="tools-code mono">${esc(t.name)}</span>` : ''}
                   ${t.config && t.config.env_service ? `<span class="badge tools-st-env" title="已绑定服务环境：${esc(t.config.env_service)}">🌐 ${esc(t.config.env_service)}</span>` : ''}
+                  ${isGenericHTTPMethod(t.method) && (t.config?.generic_http?.allowed_services || []).length ? `<span class="badge tools-st-env" title="允许的服务环境：${esc(t.config.generic_http.allowed_services.join('、'))}">🌐 ${esc(t.config.generic_http.allowed_services.join(', '))}</span>` : ''}
                   ${pCnt ? `<span class="tools-param-cnt" title="业务参数数量">${pCnt} 参</span>` : ''}
                 </div>
                 <div class="tools-desc" title="${esc(sub + (t.url ? '\n' + t.url : ''))}">${esc(sub)}</div>
@@ -1878,11 +2089,48 @@ async function convertToolToMW(id) {
   } catch (e) { toast('转换失败：' + e.message, 5000); }
 }
 async function delTool(id) { if (!confirm('删除这个工具？')) return; await api('DELETE', '/api/tools/' + id); refreshStatus(); render(); }
+let TEST_GHTTP = null;
+function updateGenericHTTPTestEnvs() {
+  if (!TEST_GHTTP) return;
+  const svcSel = $('#gh-test-svc');
+  const envSel = $('#gh-test-env');
+  if (!envSel) return;
+  const svcName = svcSel ? svcSel.value : (TEST_GHTTP.cfg.default_service || TEST_GHTTP.services[0]?.name || '');
+  const sv = TEST_GHTTP.services.find(x => x.name === svcName);
+  const allowedEnvs = (sv && sv.envs || []).filter(e => genericHTTPEnvAllowed(TEST_GHTTP.cfg, e));
+  const defEnv = sv && !sv.env_required ? (sv.default_env || allowedEnvs[0]?.key || '') : '';
+  envSel.innerHTML = `${sv && sv.env_required ? '<option value="">-- 请选择环境 --</option>' : ''}` +
+    allowedEnvs.map(e => `<option value="${esc(e.key)}" ${e.key === defEnv ? 'selected' : ''}>${esc(e.key)}${e.label ? '（' + esc(e.label) + '）' : ''} — ${esc(e.base_url)}</option>`).join('');
+}
 async function testTool(id) {
   const d = await api('GET', '/api/tools/' + id);
   const t = d.tool;
   const sv = d.env_service;
   const isFlow = String(t.method || '').toUpperCase() === 'FLOW';
+  if (isGenericHTTPMethod(t.method)) {
+    const cfg = (t.config && t.config.generic_http) || defaultGenericHTTPConfig();
+    const services = d.env_services || [];
+    TEST_GHTTP = { cfg, services };
+    const methods = (cfg.allowed_methods && cfg.allowed_methods.length) ? cfg.allowed_methods : ['GET', 'POST'];
+    const defMethod = methods.includes('GET') ? 'GET' : methods[0];
+    const defSvc = cfg.default_service || services[0]?.name || '';
+    const prefixHint = (cfg.allowed_path_prefixes || [])[0] || '/';
+    openModal(`<h2>测试工具 <span class="mono">${esc(t.name)}</span> <span class="badge m-HTTP">HTTP</span></h2>
+      <div class="form-grid">
+        ${services.length > 1 ? `<label>service *</label><select id="gh-test-svc" onchange="updateGenericHTTPTestEnvs()">${services.map(s => `<option value="${esc(s.name)}" ${s.name === defSvc ? 'selected' : ''}>${esc(s.name)}${s.description ? ' — ' + esc(s.description) : ''}</option>`).join('')}</select>` : `<label>service</label><div class="mono small">${esc(defSvc || '（未配置）')}</div>`}
+        <label>env</label><select id="gh-test-env"></select>
+        <label>method</label><select id="gh-test-method">${methods.map(m => `<option value="${esc(m)}" ${m === defMethod ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select>
+        <label>uri *</label><input id="gh-test-uri" class="mono" value="${esc(prefixHint)}" placeholder="/socinsweb/tms/...">
+        <label>query (JSON)</label><textarea id="gh-test-query" class="mono" style="min-height:58px" placeholder='{"customerId":"123"}'></textarea>
+        <label>body</label><textarea id="gh-test-body" class="mono" style="min-height:84px" placeholder='{"pageNo":1,"pageSize":20}'></textarea>
+        <label>headers (JSON)</label><textarea id="gh-test-headers" class="mono" style="min-height:58px" placeholder='{"Accept":"application/json"}'></textarea>
+        <label>timeout_ms</label><input id="gh-test-timeout" type="number" min="1000" max="${cfg.max_timeout_ms || 120000}" value="${cfg.default_timeout_ms || 30000}">
+      </div>
+      <div class="row" style="margin-top:14px"><button type="button" class="pri" onclick="runGenericHTTPTool(${id})">▶ 运行</button><span class="muted small">自动携带登录中心 Cookie 与同名 xsrf-token；不主动生成 traceId/rpcId</span></div>
+      <div id="run-out" style="margin-top:12px"></div>`);
+    updateGenericHTTPTestEnvs();
+    return;
+  }
   let envHtml = '';
   if (!isFlow && sv && Array.isArray(sv.envs) && sv.envs.length) {
     const envParam = (t.config && t.config.env_param) || 'env';
@@ -1898,6 +2146,52 @@ async function testTool(id) {
    <div class="form-grid" data-page-list="tool-test-args" data-label="测试参数">${envHtml}${paramsHtml || (envHtml ? '' : '<div class="full muted">这个工具没有参数</div>')}</div>
    <div class="row" style="margin-top:14px"><button type="button" class="pri" onclick="runTool(${id})">▶ 运行</button><span class="muted small">${isFlow ? '将按节点编排顺序执行自定义脚本与子工具（留空将尝试使用参数默认值）' : '会用专用浏览器里的登录态发出真实请求'}</span></div>
    <div id="run-out" style="margin-top:12px"></div>`);
+}
+async function runGenericHTTPTool(id) {
+  const args = {};
+  const svcSel = $('#gh-test-svc');
+  if (svcSel && svcSel.value) args.service = svcSel.value;
+  else if (TEST_GHTTP) args.service = TEST_GHTTP.cfg.default_service || TEST_GHTTP.services[0]?.name || '';
+  const envVal = ($('#gh-test-env')?.value || '').trim();
+  if (envVal) args.env = envVal;
+  args.method = ($('#gh-test-method')?.value || 'GET').trim();
+  args.uri = ($('#gh-test-uri')?.value || '').trim();
+  const qRaw = ($('#gh-test-query')?.value || '').trim();
+  if (qRaw) {
+    try { args.query = JSON.parse(qRaw); } catch { $('#run-out').innerHTML = '<div class="notice">query 不是合法的 JSON 对象</div>'; return; }
+  }
+  const bRaw = $('#gh-test-body')?.value || '';
+  if (bRaw.trim()) args.body = bRaw;
+  const hRaw = ($('#gh-test-headers')?.value || '').trim();
+  if (hRaw) {
+    try { args.headers = JSON.parse(hRaw); } catch { $('#run-out').innerHTML = '<div class="notice">headers 不是合法的 JSON 对象</div>'; return; }
+  }
+  const toVal = Number($('#gh-test-timeout')?.value || 0);
+  if (toVal > 0) args.timeout_ms = toVal;
+  $('#run-out').innerHTML = '<div class="muted">执行中…</div>';
+  try {
+    const r = await api('POST', `/api/tools/${id}/run`, { args });
+    let envl = null;
+    try { envl = JSON.parse(r.body); } catch { }
+    if (envl && typeof envl === 'object' && 'response_headers' in envl) {
+      const ok = !!envl.ok;
+      const bodyStr = typeof envl.body === 'string' ? pretty(envl.body) : JSON.stringify(envl.body, null, 2);
+      $('#run-out').innerHTML = `
+        <div class="ghttp-meta">
+          <b class="${ok ? 'st-ok' : 'st-bad'}">HTTP ${envl.status || '失败'}</b>
+          <span class="muted small">${envl.duration_ms ?? r.duration_ms} ms · ${esc(envl.service || '')}/${esc(envl.env || '')} · 登录态：${esc(r.cred_source || '')}</span>
+          ${envl.relogged ? '<span class="badge tools-st-env">已自动重登</span>' : ''}
+          ${envl.truncated ? `<span class="badge tools-st-approval">已截断 (${esc(envl.truncation_reason || '')})</span>` : ''}
+        </div>
+        ${(envl.traceId || envl.rpcId) ? `<div class="ghttp-meta small">${envl.traceId ? `<span>traceId: <code>${esc(envl.traceId)}</code></span>` : ''}${envl.rpcId ? `<span>rpcId: <code>${esc(envl.rpcId)}</code></span>` : ''}</div>` : ''}
+        ${envl.error ? `<div class="notice">${esc(envl.error)}</div>` : ''}
+        <div class="small muted mono" style="margin-top:6px">${esc(envl.method || r.method)} ${esc(envl.uri || r.url)}</div>
+        <details class="ghttp-headers"><summary>响应头（${Object.keys(envl.response_headers || {}).length} 项，已过滤敏感头）</summary><pre>${esc(JSON.stringify(envl.response_headers || {}, null, 2))}</pre></details>
+        <div class="small muted" style="margin-top:8px">响应体</div><pre>${esc(bodyStr)}</pre>`;
+      return;
+    }
+    $('#run-out').innerHTML = `<div class="row"><b class="${r.status && r.status < 400 ? 'st-ok' : 'st-bad'}">HTTP ${r.status || '失败'}</b><span class="muted small">${r.duration_ms} ms</span></div><pre>${esc(pretty(r.body))}</pre>`;
+  } catch (e) { $('#run-out').innerHTML = `<div class="notice">${esc(e.message)}</div>`; }
 }
 async function runTool(id) {
   const args = {};
@@ -2946,7 +3240,7 @@ function renderMiddlewareManagement(page) {
 function renderMiddlewareAudit(page) {
   return `<div class="card">
     <p class="muted small">AI 对中间件的调用记录，包含被拒绝的调用。</p>
-    ${page.items.length === 0 ? '<div class="empty">还没有调用记录</div>' : `<div class="table-scroll"><table class="audit"><thead><tr><th>时间</th><th>客户端</th><th>中间件</th><th>工具 / 操作</th><th>权限</th><th>结果</th></tr></thead><tbody>
+    ${page.items.length === 0 ? '<div class="empty">还没有调用记录</div>' : `<div class="table-scroll"><table class="audit"><thead><tr><th>时间</th><th>客户端</th><th>目标 / 中间件</th><th>工具 / 操作</th><th>权限</th><th>结果</th></tr></thead><tbody>
     ${page.items.map(e => `<tr><td class="small mono" style="white-space:nowrap">${esc(e.ts.replace('T', ' ').slice(0, 19))}</td><td class="small">${esc(e.client)}</td><td>${esc(e.mw)}</td>
       <td><button class="audit-operation" type="button" aria-controls="audit-operation-popover" aria-expanded="false"><span class="audit-tool mono small">${esc(e.tool)}</span><span class="act mono small muted">${esc(e.action)}</span></button></td>
       <td class="small">${esc(e.perm)}</td>${middlewareAuditResultCell(e)}</tr>`).join('')}

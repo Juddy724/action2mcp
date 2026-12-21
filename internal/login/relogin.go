@@ -1014,7 +1014,7 @@ func (a *Service) siteHeaderNames(site *sitecfg.Site) (required, probe []string)
 		}
 		var cookies []Cookie
 		for _, t := range tools {
-			targets := t.TargetsForSite(site.Origin, services[strings.TrimSpace(t.Config.EnvService)])
+			targets := t.TargetsForSiteMap(site.Origin, services)
 			if len(targets) == 0 {
 				continue
 			}
@@ -1028,7 +1028,11 @@ func (a *Service) siteHeaderNames(site *sitecfg.Site) (required, probe []string)
 			for _, msg := range t.Config.Messages {
 				addRefs(msg)
 			}
-			for _, name := range t.CredHeaders {
+			credNames := append([]string(nil), t.CredHeaders...)
+			if execution.IsGenericHTTPMethod(t.Method) && t.Config.GenericHTTP != nil && t.Config.GenericHTTP.AutoCSRFEnabled() {
+				credNames = append(credNames, t.Config.GenericHTTP.EffectiveCSRFHeaders()...)
+			}
+			for _, name := range credNames {
 				if execution.IsWSMethod(t.Method) || !IsCSRFField(name) {
 					add(true, name)
 					continue

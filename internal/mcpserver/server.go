@@ -44,6 +44,7 @@ type Options struct {
 	Middlewares func() *mwtools.Service
 	Approvals   func() *invoke.Gateway
 	Flow        func() *flow.Executor
+	Audit       func(store.AuditEntry)
 }
 
 // mcpServer is the Streamable-HTTP MCP adapter: JSON-RPC framing, discovery
@@ -57,11 +58,12 @@ type Server struct {
 	middlewares func() *mwtools.Service
 	approvals   func() *invoke.Gateway
 	flow        func() *flow.Executor
+	audit       func(store.AuditEntry)
 	results     resultSnapshots
 }
 
 func New(o Options) *Server {
-	return &Server{version: o.Version, repo: o.Repository, sessions: o.Sessions, engine: o.Engine, analysis: o.Analysis, middlewares: o.Middlewares, approvals: o.Approvals, flow: o.Flow}
+	return &Server{version: o.Version, repo: o.Repository, sessions: o.Sessions, engine: o.Engine, analysis: o.Analysis, middlewares: o.Middlewares, approvals: o.Approvals, flow: o.Flow, audit: o.Audit}
 }
 
 type rpcReq struct {
@@ -418,18 +420,31 @@ func (a *Server) invokeTool(ctx context.Context, mc *mcp.Call, name string, args
 		}
 	}
 	args, explanation = execution.ExtractApprovalNote(t, args)
+	isGeneric := execution.IsGenericHTTPMethod(t.Method)
 	prepared, err := a.engine().Prepare(t, args)
 	if err != nil {
+		if isGeneric {
+			svc, env, method, uri := execution.GenericHTTPBlockedSummary(t, args)
+			a.auditGenericHTTP(t, args, client, svc, env, t.Name, method+" "+uri, method, false, "拦截："+err.Error(), err.Error(), 0)
+		}
 		return mcp.TextResult("调用失败："+err.Error(), true), nil
 	}
 	prefix := ""
 	if t.Approval == "always" {
 		pending, err = a.approvals().Wait(ctx, t, args, prepared, client, explanation)
 		if err != nil {
+			if isGeneric {
+				svc, env, method, uri, _ := prepared.GenericHTTPInfo()
+				a.auditGenericHTTP(t, args, client, svc, env, t.Name, method+" "+uri, method, false, "审批未通过："+err.Error(), err.Error(), 0)
+			}
 			return mcp.TextResult(err.Error(), true), nil
 		}
 		if !a.approvals().CommitValid(pending) {
 			a.approvals().Service().RecordResult(pending.Record.ID, "未执行：工具在审批期间被修改/关闭/请求内容已变化")
+			if isGeneric {
+				svc, env, method, uri, _ := pending.Prepared.GenericHTTPInfo()
+				a.auditGenericHTTP(t, args, client, svc, env, t.Name, method+" "+uri, method, false, "未执行：审批期间配置变更", "工具或请求内容在审批期间变化，未执行", 0)
+			}
 			return mcp.TextResult("工具或请求内容在审批期间变化，未执行，请重新调用", true), nil
 		}
 		prepared = pending.Prepared
@@ -461,6 +476,26 @@ func (a *Server) invokeTool(ctx context.Context, mc *mcp.Call, name string, args
 	} else {
 		res, err = a.engine().Send(prepared)
 	}
+	if isGeneric {
+		svc, env, method, uri, _ := prepared.GenericHTTPInfo()
+		action := strings.TrimSpace(method + " " + uri)
+		switch {
+		case err != nil:
+			a.auditGenericHTTP(t, args, client, svc, env, t.Name, action, method, true, "调用失败："+err.Error(), err.Error(), 0)
+		case res != nil && res.Error != "":
+			summary := "请求失败：" + res.Error
+			if res.TraceID != "" {
+				summary += " (traceId=" + res.TraceID + ")"
+			}
+			a.auditGenericHTTP(t, args, client, svc, env, t.Name, action, method, true, summary, res.Body, res.DurationMs)
+		case res != nil:
+			summary := fmt.Sprintf("HTTP %d", res.Status)
+			if res.TraceID != "" {
+				summary += " (traceId=" + res.TraceID + ")"
+			}
+			a.auditGenericHTTP(t, args, client, svc, env, t.Name, action, method, true, summary, res.Body, res.DurationMs)
+		}
+	}
 	out, isErr := formatMCPCallResult(prefix, res, err)
 	if pending != nil {
 		a.approvals().Service().RecordResult(pending.Record.ID, out)
@@ -469,6 +504,41 @@ func (a *Server) invokeTool(ctx context.Context, mc *mcp.Call, name string, args
 		out = a.attachResultReference(mc, t, out, snapshot)
 	}
 	return mcp.TextResult(out, isErr), nil
+}
+
+func (a *Server) auditGenericHTTP(t *execution.Tool, args map[string]any, client, service, env, toolName, action, perm string, allowed bool, summary, full string, ms int64) {
+	if a == nil || a.audit == nil {
+		return
+	}
+	eng := a.engine()
+	scrub := func(s string) string {
+		if eng != nil {
+			return eng.ScrubApprovalText(s, eng.McpToolSecrets(t))
+		}
+		return s
+	}
+	clip := func(s string, maxRunes int) string {
+		s = scrub(s)
+		if r := []rune(s); len(r) > maxRunes {
+			return string(r[:maxRunes]) + "…"
+		}
+		return s
+	}
+	target := "http:" + service
+	if env != "" {
+		target += "/" + env
+	}
+	a.audit(store.AuditEntry{
+		Client:     clip(client, 80),
+		MW:         clip(target, 80),
+		Tool:       clip(toolName, 64),
+		Action:     scrub(strings.TrimSpace(action)),
+		Perm:       clip(perm, 32),
+		Allowed:    allowed,
+		Result:     clip(summary, 300),
+		ResultFull: scrub(full),
+		MS:         ms,
+	})
 }
 
 // recordedToolDefs turns recorded tools into MCP tool entries.

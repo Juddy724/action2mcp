@@ -15,15 +15,36 @@ import (
 const SQLGuardMaxRowsCap = sqlguard.MaxRowsCap
 
 const (
-	SQLGuardMaxRowsDefault = 200
-	WSTimeoutMinMS         = 1000
-	WSTimeoutMaxMS         = 120000
-	wsTimeoutDefaultMS     = 30000
-	WSMaxBytesMin          = 4096
-	WSMaxBytesMax          = 262144
-	wsMaxBytesDefault      = 262144
-	wsMaxMessages          = 8
+	SQLGuardMaxRowsDefault         = 200
+	WSTimeoutMinMS                 = 1000
+	WSTimeoutMaxMS                 = 120000
+	wsTimeoutDefaultMS             = 30000
+	WSMaxBytesMin                  = 4096
+	WSMaxBytesMax                  = 262144
+	wsMaxBytesDefault              = 262144
+	wsMaxMessages                  = 8
+	GenericHTTPPlaceholderURL      = "env-http://generic"
+	GenericHTTPTimeoutMinMS        = 1000
+	GenericHTTPTimeoutDefaultMS    = 30000
+	GenericHTTPTimeoutMaxDefaultMS = 120000
+	GenericHTTPTimeoutHardMaxMS    = 180000
 )
+
+type GenericHTTPConfig struct {
+	AllowedServices     []string `json:"allowed_services"`
+	DefaultService      string   `json:"default_service,omitempty"`
+	AllowedMethods      []string `json:"allowed_methods,omitempty"`
+	AllowedPathPrefixes []string `json:"allowed_path_prefixes,omitempty"`
+	AllowedEnvs         []string `json:"allowed_envs,omitempty"`
+	DeniedEnvs          []string `json:"denied_envs,omitempty"`
+	AllowProd           bool     `json:"allow_prod,omitempty"`
+	AutoCSRF            *bool    `json:"auto_csrf,omitempty"`
+	CSRFHeaders         []string `json:"csrf_headers,omitempty"`
+	AutoOrigin          *bool    `json:"auto_origin,omitempty"`
+	AutoReferer         bool     `json:"auto_referer,omitempty"`
+	DefaultTimeoutMS    int      `json:"default_timeout_ms,omitempty"`
+	MaxTimeoutMS        int      `json:"max_timeout_ms,omitempty"`
+}
 
 type SQLGuardConfig struct {
 	Enabled         bool   `json:"enabled"`
@@ -76,8 +97,9 @@ type ToolConfig struct {
 	SQLGuard       *SQLGuardConfig  `json:"sql_guard,omitempty"`
 	Collect        *WSCollectConfig `json:"collect,omitempty"`
 	Auth           *WSAuthConfig    `json:"auth,omitempty"`
-	Flow           *FlowConfig      `json:"flow,omitempty"`
-	ResultFormat   string           `json:"result_format,omitempty"`   // ""/"auto", "raw", "selector"
+	Flow           *FlowConfig        `json:"flow,omitempty"`
+	GenericHTTP    *GenericHTTPConfig `json:"generic_http,omitempty"`
+	ResultFormat   string             `json:"result_format,omitempty"`   // ""/"auto", "raw", "selector"
 	ResultSelector string           `json:"result_selector,omitempty"` // used when ResultFormat=selector
 	DetectFailure  *bool            `json:"detect_failure,omitempty"`  // nil = enabled; false disables
 	OpKind         string           `json:"op_kind,omitempty"`         // ""/"auto", "read", "write"
@@ -165,6 +187,10 @@ func IsWSMethod(method string) bool {
 
 func IsFlowMethod(method string) bool {
 	return strings.ToUpper(strings.TrimSpace(method)) == "FLOW"
+}
+
+func IsGenericHTTPMethod(method string) bool {
+	return strings.ToUpper(strings.TrimSpace(method)) == "HTTP"
 }
 
 var flowStepIDRe = regexp.MustCompile(`^[A-Za-z0-9_]{1,64}$`)
@@ -295,6 +321,21 @@ func ValidateToolConfig(method string, c ToolConfig, requireComplete bool) error
 		if ep == ApprovalNoteParam {
 			return fmt.Errorf("环境参数名不能使用保留字段 %s", ApprovalNoteParam)
 		}
+	}
+	if IsGenericHTTPMethod(method) {
+		if strings.TrimSpace(c.EnvService) != "" || strings.TrimSpace(c.EnvParam) != "" {
+			return errors.New("通用 HTTP 工具请使用 generic_http.allowed_services 配置服务环境，不要设置 env_service 或 env_param")
+		}
+		if c.Flow != nil {
+			return errors.New("通用 HTTP 工具不能包含自定义流程配置")
+		}
+		if c.SqlGuardEnabled() || len(c.Messages) > 0 || c.Collect != nil || c.Auth != nil {
+			return errors.New("通用 HTTP 工具不能包含 WebSocket 配置")
+		}
+		return ValidateGenericHTTPConfig(c.GenericHTTP)
+	}
+	if c.GenericHTTP != nil {
+		return errors.New("普通 HTTP/WebSocket/FLOW 工具不能包含通用 HTTP 配置")
 	}
 	if IsFlowMethod(method) {
 		if strings.TrimSpace(c.EnvService) != "" {

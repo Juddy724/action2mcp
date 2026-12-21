@@ -16,6 +16,20 @@ func toolOpKind(t *execution.Tool) (write bool, ann map[string]any) {
 	if t != nil && execution.IsFlowMethod(method) && t.Approval == "always" {
 		write = true
 	}
+	hasDelete := false
+	if t != nil && execution.IsGenericHTTPMethod(method) {
+		write = t.Approval == "always"
+		if t.Config.GenericHTTP != nil {
+			for _, m := range t.Config.GenericHTTP.EffectiveAllowedMethods() {
+				if analysis.IsWriteMethod(m) {
+					write = true
+				}
+				if strings.EqualFold(m, "DELETE") {
+					hasDelete = true
+				}
+			}
+		}
+	}
 	if t != nil && t.Config.SqlGuardEnabled() {
 		write = false
 	}
@@ -38,6 +52,10 @@ func toolOpKind(t *execution.Tool) (write bool, ann map[string]any) {
 		if execution.IsWSMethod(method) {
 			ann["idempotentHint"] = false
 			ann["destructiveHint"] = false
+		}
+		if execution.IsGenericHTTPMethod(method) {
+			ann["idempotentHint"] = false
+			ann["destructiveHint"] = hasDelete
 		}
 	}
 	return write, ann

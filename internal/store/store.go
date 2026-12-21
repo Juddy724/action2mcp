@@ -301,6 +301,9 @@ func saveTool(w *sql.Tx, t *execution.Tool) error {
 			t.Approval = previous
 		}
 	}
+	if err := execution.ValidateGenericHTTPApproval(t); err != nil {
+		return err
+	}
 	if t.Headers == nil {
 		t.Headers = map[string]string{}
 	}

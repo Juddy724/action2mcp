@@ -198,7 +198,12 @@ func (a *Engine) McpToolSecrets(t *Tool) []string {
 }
 
 func (a *Engine) McpInputSchema(t *Tool) map[string]any {
-	schema := t.InputSchema()
+	var schema map[string]any
+	if t != nil && IsGenericHTTPMethod(t.Method) {
+		schema = a.genericHTTPInputSchema(t)
+	} else {
+		schema = t.InputSchema()
+	}
 	if a != nil && a.envService != nil && t != nil && !IsFlowMethod(t.Method) && strings.TrimSpace(t.Config.EnvService) != "" {
 		if svc := a.envService(t.Config.EnvService); svc != nil && len(svc.Envs) > 0 {
 			envParam := t.EffectiveEnvParam()
@@ -285,6 +290,9 @@ func (a *Engine) McpInputSchema(t *Tool) map[string]any {
 }
 
 func (a *Engine) ApprovalParams(t *Tool, args map[string]any, secrets []string) []domain.Param {
+	if t != nil && IsGenericHTTPMethod(t.Method) {
+		return a.genericHTTPApprovalParams(t, args, secrets)
+	}
 	params := append([]domain.Param{}, t.Params...)
 	for i := range params {
 		p := &params[i]

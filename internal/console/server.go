@@ -352,6 +352,15 @@ func (a *Server) Handler() http.Handler {
 				resp["env_service"] = sv
 			}
 		}
+		if execution.IsGenericHTTPMethod(t.Method) && t.Config.GenericHTTP != nil {
+			list := make([]*execution.EnvService, 0, len(t.Config.GenericHTTP.AllowedServices))
+			for _, name := range t.Config.GenericHTTP.AllowedServices {
+				if sv, err := a.store.GetEnvServiceByName(name); err == nil && sv != nil {
+					list = append(list, sv)
+				}
+			}
+			resp["env_services"] = list
+		}
 		writeJSON(w, 200, resp)
 	})
 	mux.HandleFunc("GET /api/tools/{id}/sample-output", func(w http.ResponseWriter, r *http.Request) {
@@ -466,6 +475,34 @@ func (a *Server) Handler() http.Handler {
 				writeErr(w, 400, err)
 				return
 			}
+			writeJSON(w, 200, res)
+			return
+		}
+		if execution.IsGenericHTTPMethod(t.Method) {
+			eng := a.engine()
+			prepared, perr := eng.Prepare(t, in.Args)
+			if perr != nil {
+				svc, env, method, uri := execution.GenericHTTPBlockedSummary(t, in.Args)
+				a.auditGenericHTTP(eng, t, "控制台测试", svc, env, t.Name, method+" "+uri, method, false, "拦截："+perr.Error(), perr.Error(), 0)
+				writeErr(w, 400, perr)
+				return
+			}
+			res, rerr := eng.Send(prepared)
+			svc, env, method, uri, _ := prepared.GenericHTTPInfo()
+			action := strings.TrimSpace(method + " " + uri)
+			if rerr != nil {
+				a.auditGenericHTTP(eng, t, "控制台测试", svc, env, t.Name, action, method, true, "调用失败："+rerr.Error(), rerr.Error(), 0)
+				writeErr(w, 400, rerr)
+				return
+			}
+			summary := fmt.Sprintf("HTTP %d", res.Status)
+			if res.Error != "" {
+				summary = "请求失败：" + res.Error
+			}
+			if res.TraceID != "" {
+				summary += " (traceId=" + res.TraceID + ")"
+			}
+			a.auditGenericHTTP(eng, t, "控制台测试", svc, env, t.Name, action, method, true, summary, res.Body, res.DurationMs)
 			writeJSON(w, 200, res)
 			return
 		}
@@ -813,4 +850,41 @@ func summarizeSampleJSON(v any, depth int) any {
 	default:
 		return v
 	}
+}
+
+func (a *Server) auditGenericHTTP(eng *execution.Engine, t *execution.Tool, client, service, env, toolName, action, perm string, allowed bool, summary, full string, ms int64) {
+	if a == nil || a.store == nil {
+		return
+	}
+	scrub := func(s string) string {
+		if eng != nil {
+			return eng.ScrubApprovalText(s, eng.McpToolSecrets(t))
+		}
+		if a.vault != nil {
+			return a.vault.Scrub(s)
+		}
+		return s
+	}
+	clip := func(s string, maxRunes int) string {
+		s = scrub(s)
+		if r := []rune(s); len(r) > maxRunes {
+			return string(r[:maxRunes]) + "…"
+		}
+		return s
+	}
+	target := "http:" + service
+	if env != "" {
+		target += "/" + env
+	}
+	a.store.AppendAudit(store.AuditEntry{
+		Client:     clip(client, 80),
+		MW:         clip(target, 80),
+		Tool:       clip(toolName, 64),
+		Action:     scrub(strings.TrimSpace(action)),
+		Perm:       clip(perm, 32),
+		Allowed:    allowed,
+		Result:     clip(summary, 300),
+		ResultFull: scrub(full),
+		MS:         ms,
+	})
 }
