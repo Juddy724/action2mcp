@@ -108,3 +108,57 @@ func TestEmptyMiddlewareAutoSelectsSingleCandidate(t *testing.T) {
 		t.Fatalf("expected disambiguation error listing both, got: %q", text2)
 	}
 }
+
+func TestRedisToolSchemaAndSummaryWithDBs(t *testing.T) {
+	s, fx := testService(t)
+	r1 := &mwconfig.Middleware{Name: "cache_allow", Type: "redis", Config: mwconfig.MWConfig{
+		Host: "127.0.0.1", Port: 6379, RedisMode: "standalone",
+		RedisDBs: []mwconfig.RedisDB{{DB: 0, Description: "会话缓存"}, {DB: 2, Description: "订单防重锁"}},
+		Perms:    map[string]bool{"read": true},
+	}}
+	r2 := &mwconfig.Middleware{Name: "cache_cluster", Type: "redis", Config: mwconfig.MWConfig{
+		Addrs: "127.0.0.1:7000", RedisMode: "cluster",
+		Perms: map[string]bool{"read": true},
+	}}
+	r3 := &mwconfig.Middleware{Name: "cache_any", Type: "redis", Config: mwconfig.MWConfig{
+		Host: "127.0.0.1", Port: 6379, RedisMode: "standalone",
+		Perms: map[string]bool{"read": true},
+	}}
+	for _, m := range []*mwconfig.Middleware{r1, r2, r3} {
+		if err := fx.store.SaveMiddleware(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := fx.store.SavePack(&store.Pack{Name: "redis_pack", Enabled: true, MiddlewareIDs: []int64{r1.ID, r2.ID, r3.ID}}); err != nil {
+		t.Fatal(err)
+	}
+	tools := s.ToolList()
+	found := map[string]map[string]any{}
+	for _, entry := range tools {
+		found[entry["name"].(string)] = entry
+	}
+	for _, name := range []string{"redis_command", "redis_scan"} {
+		entry := found[name]
+		if entry == nil {
+			t.Fatalf("missing tool %s", name)
+		}
+		schema := entry["inputSchema"].(map[string]any)
+		props := schema["properties"].(map[string]any)
+		dbProp, ok := props["db"].(map[string]any)
+		if !ok || dbProp["type"] != "integer" || dbProp["minimum"] != 0 || dbProp["maximum"] != 255 {
+			t.Fatalf("%s db schema = %+v", name, dbProp)
+		}
+		for _, req := range schema["required"].([]string) {
+			if req == "db" {
+				t.Fatalf("%s db must be optional", name)
+			}
+		}
+		desc := entry["description"].(string)
+		if !strings.Contains(desc, "仅限 DB 库：DB 0：会话缓存、DB 2：订单防重锁") || !strings.Contains(desc, "Cluster 集群（仅支持 DB 0）") {
+			t.Fatalf("%s description missing redis DB summary: %s", name, desc)
+		}
+	}
+	if strings.Contains(s.Summary(r3), "仅限 DB 库") {
+		t.Fatalf("empty redis_dbs summary should not list allowlist: %s", s.Summary(r3))
+	}
+}

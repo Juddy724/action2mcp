@@ -16,7 +16,7 @@ func TestNativeTargetMapsDriverSnapshotWithoutChangingCacheConfig(t *testing.T) 
 	override := "typed-unsaved-password"
 	m := &mwconfig.Middleware{ID: 17, Name: "native", Type: "mysql", Config: mwconfig.MWConfig{
 		Host: "host", Port: 13306, User: "reader", PasswordRef: "ref", Database: "shop", Addrs: "broker:9092", MQKind: "kafka", RedisMode: "sentinel", MasterName: "primary",
-		TLS: true, TLSSkipVerify: true, SASL: "PLAIN", BrokerAddr: "broker:10911", Perms: map[string]bool{"select": true}, AllowedDBs: []string{"shop"}, AllowedTables: []string{"shop.orders"}, KeyPrefixes: []string{"order:"}, Topics: []string{"order*"},
+		TLS: true, TLSSkipVerify: true, SASL: "PLAIN", BrokerAddr: "broker:10911", Perms: map[string]bool{"select": true}, AllowedDBs: []string{"shop"}, AllowedTables: []string{"shop.orders"}, KeyPrefixes: []string{"order:"}, RedisDBs: []mwconfig.RedisDB{{DB: 0, Description: "session"}, {DB: 2, Description: "orders"}}, Topics: []string{"order*"},
 		MaxRows: 70, MaxResultKB: 80, TimeoutSec: 40, RequireWhere: &requireWhere,
 		// Even unrelated persisted settings participated in the old cache key.
 		WSHeaders: map[string]string{"X-Test": "{{secret.ref}}"}, Description: "keep-entire-config",
@@ -29,6 +29,12 @@ func TestNativeTargetMapsDriverSnapshotWithoutChangingCacheConfig(t *testing.T) 
 	source, destination := reflect.ValueOf(m.Config), reflect.ValueOf(native.Config)
 	for i := 0; i < destination.NumField(); i++ {
 		field := destination.Type().Field(i).Name
+		if field == "RedisDBs" {
+			if js(destination.Field(i).Interface()) != js(source.FieldByName(field).Interface()) {
+				t.Errorf("native mapping changed %s", field)
+			}
+			continue
+		}
 		if !reflect.DeepEqual(destination.Field(i).Interface(), source.FieldByName(field).Interface()) {
 			t.Errorf("native mapping dropped %s", field)
 		}

@@ -2933,7 +2933,7 @@ function renderMiddlewareManagement(page) {
     <div class="table-scroll"><table><thead><tr><th>名称</th><th>类型 / 地址</th><th>权限</th><th>范围 / 限制</th><th>流程包</th><th></th></tr></thead><tbody>
     ${page.items.map(m => `<tr>
       <td><b>${esc(m.name)}</b><div class="muted small">${esc(m.config.description || '')}</div></td>
-      <td class="mw-addr"><span class="mw-type t-${esc(m.type)}">${esc(m.kind_label)}</span><div class="mono small">${esc(mwAddr(m))}${m.config.database ? ' / ' + esc(m.config.database) : ''}</div>
+      <td class="mw-addr"><span class="mw-type t-${esc(m.type)}">${esc(m.kind_label)}</span><div class="mono small">${esc(mwAddr(m))}${m.type !== 'redis' && m.config.database ? ' / ' + esc(m.config.database) : ''}</div>
         <div class="small">${m.type === 'websocket' ? (mwIsSQL(m) ? '<span class="muted">登录中心 Cookie + 已收获的请求头令牌</span>' : '<span class="muted">使用登录中心的 Cookie</span>') : (m.config.password_ref ? (m.password_set ? '🔒 密码已保存' : '<span class="st-bad">密码待填写</span>') : '<span class="muted">无密码</span>')}</div></td>
       <td>${mwPermDefsFor(m).map(d => `<span class="perm ${m.config.perms[d.key] ? 'on' : ''}">${esc(d.label)}</span>`).join('')}${mwIsSQL(m) ? ' <span class="perm on">最多 ' + esc(m.config.max_rows || 200) + ' 行</span> <span class="perm on">必须索引</span>' + (m.config.approval === 'off' ? ' <span class="perm">审批已关闭</span>' : ' <span class="perm on">每次审批</span>') : ''}</td>
       <td class="small">${esc(mwScope(m))}</td>
@@ -3024,6 +3024,8 @@ function mwScope(m) {
     if (c.allowed_tables && c.allowed_tables.length) p.push('表：' + c.allowed_tables.join('、'));
     p.push('最多 ' + c.max_rows + ' 行'); if (c.require_where !== false) p.push('改/删须带 WHERE');
   } else if (m.type === 'redis') {
+    const dbs = (c.redis_dbs || []).filter(d => d && d.db !== undefined && d.db !== null).map(d => d.db);
+    if (dbs.length) p.push('仅限 DB：' + dbs.join('、'));
     if (c.key_prefixes && c.key_prefixes.length) p.push('key 前缀：' + c.key_prefixes.join('、'));
   } else if (m.type === 'websocket') {
     if (mwIsSQL(m)) {
@@ -3042,7 +3044,7 @@ function mwDefault(type) {
   const ws = type === 'websocket';
   return { id: 0, name: '', type, password_set: false, config: { host: ws ? '' : '127.0.0.1', port: type === 'mysql' ? 3306 : type === 'redis' ? 6379 : ws ? 0 : 9876, user: '', password_ref: '', database: '',
     addrs: '', mq_kind: 'rocketmq', redis_mode: 'standalone', master_name: '', tls: false, tls_skip_verify: false, sasl: '', broker_addr: '', perms,
-    allowed_dbs: [], allowed_tables: [], key_prefixes: [], topics: [], max_rows: 200, max_result_kb: 256, timeout_sec: ws ? 30 : 15, require_where: true, description: '',
+    allowed_dbs: [], allowed_tables: [], key_prefixes: [], redis_dbs: [], topics: [], max_rows: 200, max_result_kb: 256, timeout_sec: ws ? 30 : 15, require_where: true, description: '',
     url: '', ws_mode: 'terminal', ws_messages: ['{"type":"TERMINAL_COMMAND","text":"{{command}}"}', '{"type":"TERMINAL_COMMAND","text":"\\r"}'],
     command_allow: ['tail', 'head', 'ls', 'cat', 'grep', 'pwd'], datasources: [], sql_defaults: {} } };
 }
@@ -3089,6 +3091,7 @@ function openMWEditor(m) {
     <label class="f-broker">Broker 地址</label><input id="mw-broker" class="mono f-broker" value="${esc(c.broker_addr)}" placeholder="创建 Topic 用，默认 NameServer 主机:10911">
     <label class="f-tls">TLS</label><div class="row f-tls"><label><input type="checkbox" id="mw-tls" ${c.tls ? 'checked' : ''}> 使用 TLS 加密连接</label><label><input type="checkbox" id="mw-tlsskip" ${c.tls_skip_verify ? 'checked' : ''}> 不校验证书</label></div>
     <label>说明</label><input id="mw-desc" value="${esc(c.description)}" placeholder="可选，会展示给 AI，如：订单相关表都在这里">
+    ${t === 'redis' ? redisDBTableHTML(redisInitialDBs(c), c.redis_mode) : ''}
     <div class="full"><h3 style="margin:10px 0 4px">权限 <span class="muted small" style="font-weight:400">没开启的操作，AI 调用时会收到「无权限」错误</span></h3>
       <div class="perms" id="mw-perms">${defs.map(d => permSwitchHTML(d, !!(c.perms && c.perms[d.key]))).join('')}</div></div>
     <div class="full"><h3 style="margin:10px 0 4px">范围与限制</h3></div>
@@ -3175,6 +3178,66 @@ function collectDatasources() {
     return d;
   }).filter(d => d.alias || d.ds_id || d.env_id || d.description);
 }
+function redisDBHintText(rmode) {
+  if (rmode === 'cluster') return 'Cluster 集群模式仅支持 DB 0。可添加 DB 0 填写给 AI 的说明，或留空。';
+  return '留空表示不限制 DB（可访问 0-255，不传 db 参数默认 0）。配置后既作为给 AI 的说明，也作为访问白名单，仅允许访问列表内的 DB。';
+}
+function redisInitialDBs(c) {
+  if (c && Array.isArray(c.redis_dbs) && c.redis_dbs.length > 0) return c.redis_dbs;
+  const legacy = c && c.database != null ? String(c.database).trim() : '';
+  if (legacy !== '' && /^\d+$/.test(legacy)) {
+    const n = Number(legacy);
+    if (n >= 0 && n <= 255) return [{ db: n, description: '' }];
+  }
+  return [];
+}
+function redisDBTableHTML(rows, rmode) {
+  const list = rows || [];
+  return `<div class="full"><div class="row" style="margin:10px 0 6px"><h3 style="margin:0">DB 库配置</h3><span id="mw-rdb-hint" class="muted small grow">${esc(redisDBHintText(rmode))}</span><button type="button" class="sm" onclick="addRedisDBRow()">添加</button></div>
+    <table class="ds-table rdb-table"><thead><tr><th>DB 编号</th><th>说明（给AI看）</th><th></th></tr></thead>
+    <tbody id="mw-rdb-body" data-page-list="middleware-redis-dbs" data-label="DB 库">${list.map(redisDBRowHTML).join('')}</tbody></table></div>`;
+}
+function redisDBRowHTML(d) {
+  d = d || {};
+  const dbVal = (d.db === undefined || d.db === null || d.db === '') ? '' : String(d.db);
+  return `<tr class="rdb-row">
+    <td><input class="rdb-num mono" type="number" min="0" max="255" step="1" placeholder="如 0" value="${esc(dbVal)}"></td>
+    <td><input class="rdb-desc" placeholder="例如：订单防重锁" value="${esc(d.description || '')}"></td>
+    <td class="rdb-actions"><button type="button" class="danger sm" onclick="delRedisDBRow(this)">删除</button></td></tr>`;
+}
+function addRedisDBRow() {
+  const tb = $('#mw-rdb-body');
+  if (!tb) return;
+  tb.insertAdjacentHTML('beforeend', redisDBRowHTML({}));
+  const page = listPage(tb.dataset.pageList);
+  page.page = Math.ceil(tb.children.length / page.pageSize);
+  mountedListDraws.get(tb)?.();
+}
+function delRedisDBRow(btn) {
+  const tr = btn.closest('tr');
+  if (tr) tr.remove();
+  const tb = $('#mw-rdb-body');
+  if (!tb) return;
+  mountedListDraws.get(tb)?.();
+}
+function collectRedisDBs(rmode) {
+  const list = [];
+  const seen = new Set();
+  for (const tr of document.querySelectorAll('#mw-rdb-body tr')) {
+    const raw = ($('.rdb-num', tr).value || '').trim();
+    const desc = ($('.rdb-desc', tr).value || '').trim();
+    if (raw === '' && desc === '') continue;
+    if (raw === '') return { error: '请填写 DB 编号（已填写说明的行不能缺少编号）' };
+    if (!/^\d+$/.test(raw)) return { error: 'Redis DB 编号必须是 0-255 的整数：' + raw };
+    const n = Number(raw);
+    if (n < 0 || n > 255) return { error: 'Redis DB 编号必须是 0-255 的整数：' + raw };
+    if (rmode === 'cluster' && n !== 0) return { error: 'Redis Cluster 集群模式仅支持 DB 0' };
+    if (seen.has(n)) return { error: 'Redis DB ' + n + ' 重复配置' };
+    seen.add(n);
+    list.push(desc ? { db: n, description: desc } : { db: n });
+  }
+  return { list };
+}
 function looksLikeTermMsgs(s) { return s.includes('{{command}}') && !s.includes('{{sql}}'); }
 function looksLikeDefaultSQLMsgs(s) { return s.trim() === DEFAULT_WS_SQL_MSG; }
 let lastWSMode = null;
@@ -3192,7 +3255,11 @@ function mwFormUI() {
   const useAddrs = !ws && ((t === 'mq' && kind !== 'rabbitmq') || (t === 'redis' && rmode !== 'standalone'));
   const show = (cls, on) => document.querySelectorAll('#modal-body .' + cls).forEach(el => el.style.display = on ? '' : 'none');
   show('f-host', !ws && !useAddrs); show('f-addrs', useAddrs); show('f-master', !ws && t === 'redis' && rmode === 'sentinel');
-  show('f-db', !ws && (t !== 'mq' || kind === 'rabbitmq')); show('f-sasl', !ws && kind === 'kafka'); show('f-broker', !ws && kind === 'rocketmq');
+  show('f-db', !ws && (t === 'mysql' || (t === 'mq' && kind === 'rabbitmq'))); show('f-sasl', !ws && kind === 'kafka'); show('f-broker', !ws && kind === 'rocketmq');
+  if (t === 'redis') {
+    const rdbHint = $('#mw-rdb-hint');
+    if (rdbHint) rdbHint.textContent = redisDBHintText(rmode);
+  }
   show('f-tls', !ws && kind !== 'rocketmq'); show('f-user', !ws); show('f-pw', !ws);
   const sql = ws && currentWSMode() === 'sql_console';
   show('f-term', ws && !sql); show('f-sql', sql);
@@ -3245,6 +3312,12 @@ function mwCollect(id) {
     max_rows: $('#mw-maxrows') ? +$('#mw-maxrows').value : 200, max_result_kb: +$('#mw-maxkb').value, timeout_sec: +$('#mw-timeout').value,
     require_where: $('#mw-where') ? $('#mw-where').checked : true, description: $('#mw-desc').value.trim(),
   };
+  if (t === 'redis') {
+    cfg.database = '';
+    const rdb = collectRedisDBs(cfg.redis_mode || 'standalone');
+    if (rdb.error) return { error: rdb.error };
+    cfg.redis_dbs = rdb.list;
+  }
   if (t === 'websocket') {
     cfg.url = $('#mw-url').value.trim();
     cfg.ws_messages = $('#mw-msgs').value.split('\n').map(s => s.trim()).filter(Boolean);
@@ -3288,12 +3361,15 @@ function wsTemplateHint() {
 async function saveMW(id) {
   if (!wsTemplateReady()) { toast(wsTemplateHint()); return; }
   const body = mwCollect(id);
+  if (body.error) { toast(body.error, 5000); return; }
   try { id ? await api('PUT', '/api/middleware/' + id, body) : await api('POST', '/api/middleware', body); closeModal(); toast('已保存'); render(); }
   catch (e) { toast('保存失败：' + e.message, 5000); }
 }
 async function testMWForm(id, btn) {
   if (!wsTemplateReady()) { $('#mw-test-res').innerHTML = '<div class="notice">' + esc(wsTemplateHint()) + '</div>'; return; }
-  const body = mwCollect(id); btn.disabled = true; $('#mw-test-res').innerHTML = '<span class="muted">正在连接…</span>';
+  const body = mwCollect(id);
+  if (body.error) { $('#mw-test-res').innerHTML = '<div class="notice">' + esc(body.error) + '</div>'; return; }
+  btn.disabled = true; $('#mw-test-res').innerHTML = '<span class="muted">正在连接…</span>';
   try { const r = await api('POST', '/api/middleware/test', body);
     $('#mw-test-res').innerHTML = r.ok ? `<div class="ok-notice">✔ ${esc(r.msg)}（${r.ms}ms）</div>` : `<div class="notice">✘ 连接失败：${esc(r.error)}</div>`; }
   catch (e) { $('#mw-test-res').innerHTML = `<div class="notice">✘ ${esc(e.message)}</div>`; }

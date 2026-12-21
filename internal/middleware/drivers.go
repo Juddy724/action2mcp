@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"reflect"
 	"sync"
 )
 
@@ -44,7 +45,8 @@ type Observer interface {
 type Drivers struct {
 	mu   sync.Mutex
 	pool sync.Map
-	keys map[int64]string
+	cfgs map[int64]string
+	keys map[int64]map[string]struct{}
 }
 
 // Test probes connectivity using the supplied context. The caller bounds its
@@ -88,31 +90,60 @@ func (c *mwCall) done(result string, err error) (string, bool) {
 	return c.observer.Complete(c.action, result, err)
 }
 
-func (a *Drivers) put(id int64, key string, v any) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.keys == nil {
-		a.keys = map[int64]string{}
-	}
-	if old, ok := a.keys[id]; ok && old != key {
-		if ov, ok := a.pool.LoadAndDelete(old); ok {
-			go closeClient(ov)
-		}
-	}
-	a.keys[id] = key
-	a.pool.Store(key, v)
+func sameClient(a, b any) bool {
+	ta := reflect.TypeOf(a)
+	return ta != nil && ta == reflect.TypeOf(b) && ta.Comparable() && a == b
 }
 
-// Drop invalidates and asynchronously closes the cached client for id.
-func (a *Drivers) Drop(id int64) {
+func (a *Drivers) put(id int64, key string, v any) {
+	a.putScoped(id, key, key, v)
+}
+
+func (a *Drivers) putScoped(id int64, cfgKey, entryKey string, v any) any {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if old, ok := a.keys[id]; ok {
-		if ov, ok := a.pool.LoadAndDelete(old); ok {
-			go closeClient(ov)
+	if a.cfgs == nil {
+		a.cfgs = map[int64]string{}
+	}
+	if a.keys == nil {
+		a.keys = map[int64]map[string]struct{}{}
+	}
+	if oldCfg, ok := a.cfgs[id]; ok && oldCfg != cfgKey {
+		for oldKey := range a.keys[id] {
+			if ov, ok := a.pool.LoadAndDelete(oldKey); ok {
+				go closeClient(ov)
+			}
 		}
 		delete(a.keys, id)
 	}
+	if a.keys[id] == nil {
+		a.keys[id] = map[string]struct{}{}
+	}
+	if existing, ok := a.pool.Load(entryKey); ok {
+		a.cfgs[id] = cfgKey
+		a.keys[id][entryKey] = struct{}{}
+		if !sameClient(existing, v) {
+			go closeClient(v)
+		}
+		return existing
+	}
+	a.cfgs[id] = cfgKey
+	a.keys[id][entryKey] = struct{}{}
+	a.pool.Store(entryKey, v)
+	return v
+}
+
+// Drop invalidates and asynchronously closes all cached clients for id.
+func (a *Drivers) Drop(id int64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for oldKey := range a.keys[id] {
+		if ov, ok := a.pool.LoadAndDelete(oldKey); ok {
+			go closeClient(ov)
+		}
+	}
+	delete(a.keys, id)
+	delete(a.cfgs, id)
 }
 
 func closeClient(v any) {

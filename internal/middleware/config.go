@@ -5,6 +5,12 @@ import (
 	"fmt"
 )
 
+// RedisDB describes one allowed Redis logical DB and its AI-facing purpose.
+type RedisDB struct {
+	DB          int    `json:"db"`
+	Description string `json:"description,omitempty"`
+}
+
 // Config is the native-driver connection and policy snapshot, not a persistence model.
 type Config struct {
 	Host          string          `json:"host"`
@@ -24,6 +30,7 @@ type Config struct {
 	AllowedDBs    []string        `json:"allowed_dbs"`
 	AllowedTables []string        `json:"allowed_tables"`
 	KeyPrefixes   []string        `json:"key_prefixes"`
+	RedisDBs      []RedisDB       `json:"redis_dbs,omitempty"`
 	Topics        []string        `json:"topics"`
 	MaxRows       int
 	MaxResultKB   int

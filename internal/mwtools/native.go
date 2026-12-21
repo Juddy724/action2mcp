@@ -10,6 +10,13 @@ type nativeObserver struct{ call *mwCall }
 
 // nativeTarget keeps browser/site/login dependencies out of native drivers.
 func (a *Service) nativeTarget(m *mwconfig.Middleware) *middleware.Target {
+	var redisDBs []middleware.RedisDB
+	if m.Config.RedisDBs != nil {
+		redisDBs = make([]middleware.RedisDB, len(m.Config.RedisDBs))
+		for i, d := range m.Config.RedisDBs {
+			redisDBs[i] = middleware.RedisDB{DB: d.DB, Description: d.Description}
+		}
+	}
 	return &middleware.Target{ID: m.ID, Name: m.Name, Type: m.Type, CacheConfig: js(m.Config),
 		Password: func() (string, error) { return a.Password(m) },
 		Config: middleware.Config{
@@ -30,6 +37,7 @@ func (a *Service) nativeTarget(m *mwconfig.Middleware) *middleware.Target {
 			AllowedDBs:    m.Config.AllowedDBs,
 			AllowedTables: m.Config.AllowedTables,
 			KeyPrefixes:   m.Config.KeyPrefixes,
+			RedisDBs:      redisDBs,
 			Topics:        m.Config.Topics,
 			MaxRows:       m.Config.MaxRows,
 			MaxResultKB:   m.Config.MaxResultKB,

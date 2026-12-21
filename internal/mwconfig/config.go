@@ -12,6 +12,12 @@ import (
 	"strings"
 )
 
+// RedisDB describes one allowed Redis logical DB and its AI-facing purpose.
+type RedisDB struct {
+	DB          int    `json:"db"`
+	Description string `json:"description,omitempty"`
+}
+
 type MWConfig struct {
 	Host          string                     `json:"host"`
 	Port          int                        `json:"port"`
@@ -30,6 +36,7 @@ type MWConfig struct {
 	AllowedDBs    []string                   `json:"allowed_dbs"`
 	AllowedTables []string                   `json:"allowed_tables"`
 	KeyPrefixes   []string                   `json:"key_prefixes"`
+	RedisDBs      []RedisDB                  `json:"redis_dbs,omitempty"`
 	Topics        []string                   `json:"topics"`
 	URL           string                     `json:"url,omitempty"`         // WebSocket address template, wss://…
 	WSMessages    []string                   `json:"ws_messages,omitempty"` // text frames; {{command}} or {{sql}}
@@ -226,6 +233,9 @@ func (m *Middleware) Normalize() error {
 	if m.Type != "websocket" || !m.Config.IsSQLConsole() {
 		m.Config.Approval = ""
 	}
+	if m.Type != "redis" {
+		m.Config.RedisDBs = nil
+	}
 	c := &m.Config
 	c.Host = strings.TrimSpace(c.Host)
 	c.User = strings.TrimSpace(c.User)
@@ -278,10 +288,31 @@ func (m *Middleware) Normalize() error {
 			c.Port = 6379
 		}
 		if c.Database != "" {
-			var n int
-			if _, err := fmt.Sscanf(c.Database, "%d", &n); err != nil || n < 0 || n > 255 {
+			n, err := strconv.Atoi(c.Database)
+			if err != nil || n < 0 || n > 255 {
 				return errors.New("Redis 库编号必须是 0-255 的数字")
 			}
+		}
+		if len(c.RedisDBs) == 0 {
+			c.RedisDBs = nil
+		} else {
+			seenDB := make(map[int]bool, len(c.RedisDBs))
+			cleanDBs := make([]RedisDB, 0, len(c.RedisDBs))
+			for _, d := range c.RedisDBs {
+				if d.DB < 0 || d.DB > 255 {
+					return errors.New("Redis DB 编号必须是 0-255 的整数")
+				}
+				if c.RedisMode == "cluster" && d.DB != 0 {
+					return errors.New("Redis Cluster 集群模式仅支持 DB 0")
+				}
+				if seenDB[d.DB] {
+					return fmt.Errorf("Redis DB %d 重复配置", d.DB)
+				}
+				seenDB[d.DB] = true
+				d.Description = strings.TrimSpace(d.Description)
+				cleanDBs = append(cleanDBs, d)
+			}
+			c.RedisDBs = cleanDBs
 		}
 	case "mq":
 		if _, ok := MQKindLabel[c.MQKind]; !ok {
@@ -338,6 +369,25 @@ func (m *Middleware) Normalize() error {
 		}
 	}
 	return nil
+}
+
+func (d RedisDB) labelForAI() string {
+	desc := strings.TrimSpace(d.Description)
+	if desc == "" {
+		return fmt.Sprintf("DB %d", d.DB)
+	}
+	return fmt.Sprintf("DB %d：%s", d.DB, desc)
+}
+
+func (m *Middleware) RedisDBListForAI() string {
+	if m == nil || len(m.Config.RedisDBs) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(m.Config.RedisDBs))
+	for _, d := range m.Config.RedisDBs {
+		parts = append(parts, d.labelForAI())
+	}
+	return strings.Join(parts, "、")
 }
 
 // OverridePassword attaches a typed, unsaved console password for one connection test.

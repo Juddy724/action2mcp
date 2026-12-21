@@ -108,10 +108,10 @@ func mwToolDefs() []ToolDef {
 			map[string]any{"database": str("库名（可选，默认用中间件的默认库）")}, nil, ""},
 		{"db_describe_table", "mysql", "查看一张表的列定义（需要「查」权限）。",
 			map[string]any{"table": str("表名，可以写成 库名.表名")}, []string{"table"}, ""},
-		{"redis_command", "redis", "在 Redis 中间件上执行一条命令。读命令需要「读」，写命令需要「写」，DEL/HDEL/LPOP 等需要「删」，EVAL 需要「脚本」。FLUSHALL/FLUSHDB/CONFIG/SHUTDOWN/DEBUG/KEYS 等危险命令一律禁止（找 key 请用 redis_scan）。",
-			map[string]any{"args": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": `命令和参数，例如 ["HGETALL","user:1"]`}, "command": str("也可以直接写成一行命令，例如 GET user:1（有 args 时忽略）")}, nil, ""},
-		{"redis_scan", "redis", "用 SCAN 按模式查找 key（需要「读」权限），不会阻塞 Redis。",
-			map[string]any{"match": str("匹配模式，例如 user:*（可选）"), "max": map[string]any{"type": "integer", "description": "最多返回多少个 key，默认 100"}}, nil, ""},
+		{"redis_command", "redis", "在 Redis 中间件上执行一条命令。读命令需要「读」，写命令需要「写」，DEL/HDEL/LPOP 等需要「删」，EVAL 需要「脚本」。FLUSHALL/FLUSHDB/CONFIG/SHUTDOWN/DEBUG/KEYS/SELECT 等危险命令一律禁止（找 key 请用 redis_scan，切库请用 db 参数）。参数 db 指定 DB 库编号（0-255，不传默认 0）；请对照下方中间件说明里的 DB 列表选择对应库，配置了 DB 列表的中间件仅允许访问列表内的 DB。",
+			map[string]any{"args": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": `命令和参数，例如 ["HGETALL","user:1"]`}, "command": str("也可以直接写成一行命令，例如 GET user:1（有 args 时忽略）"), "db": map[string]any{"type": "integer", "minimum": 0, "maximum": 255, "description": "Redis DB 库编号（0-255，可选，不传默认 0；请参考下方中间件的 DB 库说明，配置了 DB 列表时仅允许访问列表内的库）"}}, nil, ""},
+		{"redis_scan", "redis", "用 SCAN 按模式查找 key（需要「读」权限），不会阻塞 Redis。参数 db 指定 DB 库编号（0-255，不传默认 0）；请对照下方中间件说明里的 DB 列表选择对应库，配置了 DB 列表的中间件仅允许访问列表内的 DB。",
+			map[string]any{"match": str("匹配模式，例如 user:*（可选）"), "max": map[string]any{"type": "integer", "description": "最多返回多少个 key，默认 100"}, "db": map[string]any{"type": "integer", "minimum": 0, "maximum": 255, "description": "Redis DB 库编号（0-255，可选，不传默认 0；请参考下方中间件的 DB 库说明，配置了 DB 列表时仅允许访问列表内的库）"}}, nil, ""},
 		{"mq_send", "mq", "向消息队列发送一条消息（需要「发送」权限）。Kafka / RocketMQ：topic 是 Topic，key 是消息 key，tag 是 RocketMQ 的 Tag。RabbitMQ：只填 topic 时发到同名队列；同时填 key 时 topic 当作 exchange、key 当作 routing key。",
 			map[string]any{"topic": str("Topic / 队列 / exchange"), "body": str("消息内容"), "key": str("消息 key / routing key（可选）"), "tag": str("RocketMQ Tag（可选）")}, []string{"topic", "body"}, ""},
 		{"mq_peek", "mq", "查看 Topic / 队列里最近的几条消息（需要「查看消息」权限）。只查看，不提交消费位点；RabbitMQ 会把取出的消息放回队列（会标记为 redelivered）。",
@@ -272,6 +272,12 @@ func (a *Service) Summary(m *mwconfig.Middleware) string {
 			s += "；只允许表：" + strings.Join(c.AllowedTables, "、")
 		}
 	case "redis":
+		if c.RedisMode == "cluster" {
+			s += "；Cluster 集群（仅支持 DB 0）"
+		}
+		if list := m.RedisDBListForAI(); list != "" {
+			s += "；仅限 DB 库：" + list
+		}
 		if len(c.KeyPrefixes) > 0 {
 			s += "；只允许 key 前缀：" + strings.Join(c.KeyPrefixes, "、")
 		}

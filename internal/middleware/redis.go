@@ -3,8 +3,10 @@ package middleware
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,7 +29,7 @@ var redisCmds = map[string]redisSpec{}
 var redisBlocked = map[string]string{
 	"FLUSHALL": "会清空整个 Redis", "FLUSHDB": "会清空整个库", "CONFIG": "会修改服务器配置", "SHUTDOWN": "会关闭 Redis",
 	"DEBUG": "调试命令", "KEYS": "会阻塞 Redis，请改用 redis_scan", "MONITOR": "会持续输出所有命令", "SUBSCRIBE": "订阅会一直阻塞",
-	"PSUBSCRIBE": "订阅会一直阻塞", "SSUBSCRIBE": "订阅会一直阻塞", "SELECT": "不允许切换库", "MOVE": "不允许跨库移动", "SWAPDB": "不允许交换库",
+	"PSUBSCRIBE": "订阅会一直阻塞", "SSUBSCRIBE": "订阅会一直阻塞", "SELECT": "不允许执行 SELECT 切换库，请通过 db 参数指定库编号", "MOVE": "不允许跨库移动", "SWAPDB": "不允许交换库",
 	"MULTI": "不支持事务", "EXEC": "不支持事务", "WATCH": "不支持事务", "SCRIPT": "不允许管理脚本", "FUNCTION": "不允许管理函数",
 	"ACL": "不允许管理账号", "CLIENT": "不允许管理连接", "CLUSTER": "不允许管理集群", "SAVE": "会阻塞 Redis", "BGSAVE": "持久化管理",
 	"BGREWRITEAOF": "持久化管理", "LASTSAVE": "持久化管理", "MIGRATE": "不允许迁移数据", "MODULE": "不允许加载模块",
@@ -183,27 +185,154 @@ func hasAnyPrefix(s string, ps []string) bool {
 	return false
 }
 
-func (a *Drivers) redisClient(m *Target) (redis.UniversalClient, error) {
+const redisDBRangeErr = "db 参数必须是 0-255 的整数"
+
+func parseRedisDB(args map[string]any, def int) (int, error) {
+	raw, ok := args["db"]
+	if !ok || raw == nil {
+		return def, nil
+	}
+	switch v := raw.(type) {
+	case int:
+		if v < 0 || v > 255 {
+			return 0, errors.New(redisDBRangeErr)
+		}
+		return v, nil
+	case int32:
+		if v < 0 || v > 255 {
+			return 0, errors.New(redisDBRangeErr)
+		}
+		return int(v), nil
+	case int64:
+		if v < 0 || v > 255 {
+			return 0, errors.New(redisDBRangeErr)
+		}
+		return int(v), nil
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v || v < 0 || v > 255 {
+			return 0, errors.New(redisDBRangeErr)
+		}
+		return int(v), nil
+	case json.Number:
+		s := strings.TrimSpace(v.String())
+		if s == "" {
+			return def, nil
+		}
+		n, err := strconv.Atoi(s)
+		if err != nil || n < 0 || n > 255 {
+			return 0, errors.New(redisDBRangeErr)
+		}
+		return n, nil
+	case string:
+		s := strings.TrimSpace(v)
+		if s == "" {
+			return def, nil
+		}
+		n, err := strconv.Atoi(s)
+		if err != nil || n < 0 || n > 255 {
+			return 0, errors.New(redisDBRangeErr)
+		}
+		return n, nil
+	default:
+		return 0, errors.New(redisDBRangeErr)
+	}
+}
+
+func (c *Config) checkRedisDB(db int) error {
+	if len(c.RedisDBs) == 0 {
+		return nil
+	}
+	for _, d := range c.RedisDBs {
+		if d.DB == db {
+			return nil
+		}
+	}
+	parts := make([]string, 0, len(c.RedisDBs))
+	for _, d := range c.RedisDBs {
+		desc := strings.TrimSpace(d.Description)
+		if desc == "" {
+			parts = append(parts, fmt.Sprintf("DB %d", d.DB))
+		} else {
+			parts = append(parts, fmt.Sprintf("DB %d（%s）", d.DB, desc))
+		}
+	}
+	return fmt.Errorf("无权限：Redis DB %d 不在允许访问的范围内（允许：%s）", db, strings.Join(parts, "、"))
+}
+
+func (c *Config) testRedisDB() int {
+	if c.RedisMode == "cluster" || len(c.RedisDBs) == 0 {
+		return 0
+	}
+	for _, d := range c.RedisDBs {
+		if d.DB == 0 {
+			return 0
+		}
+	}
+	return c.RedisDBs[0].DB
+}
+
+func redisAction(db int, base string) string {
+	if db != 0 {
+		return fmt.Sprintf("[db=%d] %s", db, base)
+	}
+	return base
+}
+
+func redisBlockedAction(args map[string]any, db int, base string) string {
+	if base == "" {
+		base = "REDIS"
+	}
+	if raw, exists := args["db"]; exists && raw != nil {
+		s := strings.TrimSpace(fmt.Sprint(raw))
+		if s != "" {
+			return fmt.Sprintf("[db=%s] %s", s, base)
+		}
+	}
+	return redisAction(db, base)
+}
+
+func validateRedisDB(cfg *Config, mName string, args map[string]any) (int, string) {
+	db, err := parseRedisDB(args, 0)
+	if err != nil {
+		return 0, err.Error()
+	}
+	if cfg.RedisMode == "cluster" && db != 0 {
+		return db, "已拦截：Cluster 集群模式仅支持 DB 0，不能指定其他 db"
+	}
+	if err := cfg.checkRedisDB(db); err != nil {
+		msg := err.Error()
+		if strings.HasPrefix(msg, "无权限：") {
+			msg = fmt.Sprintf("无权限：中间件「%s」%s", mName, strings.TrimPrefix(msg, "无权限："))
+		}
+		return db, msg
+	}
+	return db, ""
+}
+
+func (m *Target) redisCacheKey(pw string, db int) string {
+	return fmt.Sprintf("%s|db=%d", m.cacheKey(pw), db)
+}
+
+func (a *Drivers) redisClient(m *Target, db int) (redis.UniversalClient, error) {
 	pw, err := m.Password()
 	if err != nil {
 		return nil, err
 	}
-	key := m.cacheKey(pw)
-	if v, ok := a.pool.Load(key); ok {
+	cfgKey := m.cacheKey(pw)
+	entryKey := m.redisCacheKey(pw, db)
+	if v, ok := a.pool.Load(entryKey); ok {
 		return v.(redis.UniversalClient), nil
 	}
 	c := m.Config
 	opt := &redis.UniversalOptions{
 		Username:     c.User,
 		Password:     pw,
+		DB:           db,
 		DialTimeout:  8 * time.Second,
 		ReadTimeout:  time.Duration(c.timeoutSec()) * time.Second,
 		WriteTimeout: time.Duration(c.timeoutSec()) * time.Second,
 		PoolSize:     4,
 		MaxRetries:   1,
-	}
-	if c.Database != "" {
-		opt.DB, _ = strconv.Atoi(c.Database)
 	}
 	if c.TLS {
 		opt.TLSConfig = &tls.Config{InsecureSkipVerify: c.TLSSkipVerify, MinVersion: tls.VersionTLS12}
@@ -221,12 +350,12 @@ func (a *Drivers) redisClient(m *Target) (redis.UniversalClient, error) {
 		opt.Addrs = []string{joinHostPort(c.Host, c.Port)}
 		cl = redis.NewClient(opt.Simple())
 	}
-	a.put(m.ID, key, cl)
-	return cl, nil
+	return a.putScoped(m.ID, cfgKey, entryKey, cl).(redis.UniversalClient), nil
 }
 
 func (a *Drivers) testRedis(ctx context.Context, m *Target) (string, error) {
-	cl, err := a.redisClient(m)
+	db := m.Config.testRedisDB()
+	cl, err := a.redisClient(m, db)
 	if err != nil {
 		return "", err
 	}
@@ -241,6 +370,9 @@ func (a *Drivers) testRedis(ctx context.Context, m *Target) (string, error) {
 				ver = "，版本 " + strings.TrimSpace(strings.TrimPrefix(l, "redis_version:"))
 			}
 		}
+	}
+	if db != 0 {
+		return fmt.Sprintf("连接成功（DB %d）%s", db, ver), nil
 	}
 	return "连接成功" + ver, nil
 }
@@ -294,7 +426,12 @@ func (a *Drivers) callRedis(ctx context.Context, c *mwCall, args map[string]any)
 	defer cancel()
 	if c.tool == "redis_scan" {
 		match := argStr(args, "match")
-		c.action = "SCAN MATCH " + match
+		db, blockMsg := validateRedisDB(cfg, c.m.Name, args)
+		if blockMsg != "" {
+			c.action = redisBlockedAction(args, db, "SCAN MATCH "+match)
+			return c.blocked(blockMsg), true
+		}
+		c.action = redisAction(db, "SCAN MATCH "+match)
 		if msg, ok := c.need("read"); !ok {
 			return msg, true
 		}
@@ -316,7 +453,7 @@ func (a *Drivers) callRedis(ctx context.Context, c *mwCall, args map[string]any)
 				return c.blocked(fmt.Sprintf("无权限：中间件「%s」只允许 key 前缀 %s，匹配模式 %q 超出范围", c.m.Name, strings.Join(cfg.KeyPrefixes, "、"), match)), true
 			}
 		}
-		cl, err := a.redisClient(c.m)
+		cl, err := a.redisClient(c.m, db)
 		if err != nil {
 			return c.done("", err)
 		}
@@ -354,12 +491,19 @@ func (a *Drivers) callRedis(ctx context.Context, c *mwCall, args map[string]any)
 		}
 	}
 	perm, keys, err := classifyRedis(cmd, cfg)
+	baseAction := ""
 	if len(cmd) > 0 {
-		c.action = strings.ToUpper(cmd[0])
+		baseAction = strings.ToUpper(cmd[0])
 		if len(keys) > 0 {
-			c.action += " " + strings.Join(keys, " ")
+			baseAction += " " + strings.Join(keys, " ")
 		}
 	}
+	db, blockMsg := validateRedisDB(cfg, c.m.Name, args)
+	if blockMsg != "" {
+		c.action = redisBlockedAction(args, db, baseAction)
+		return c.blocked(blockMsg), true
+	}
+	c.action = redisAction(db, baseAction)
 	if err != nil {
 		msg := err.Error()
 		if strings.HasPrefix(msg, "无权限：") {
@@ -370,7 +514,7 @@ func (a *Drivers) callRedis(ctx context.Context, c *mwCall, args map[string]any)
 	if msg, ok := c.need(perm); !ok {
 		return msg, true
 	}
-	cl, err := a.redisClient(c.m)
+	cl, err := a.redisClient(c.m, db)
 	if err != nil {
 		return c.done("", err)
 	}
